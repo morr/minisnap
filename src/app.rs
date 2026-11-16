@@ -890,6 +890,10 @@ impl AppController {
                 config.capture_edit_hotkey.mods,
                 config.capture_edit_hotkey.key,
             ),
+            capture_upload_hotkey: hotkeys::render_combo(
+                config.capture_upload_hotkey.mods,
+                config.capture_upload_hotkey.key,
+            ),
             open_hotkey: hotkeys::render_combo(config.open_hotkey.mods, config.open_hotkey.key),
             save_dir: config.save_dir.display().to_string(),
             retention: config.retention,

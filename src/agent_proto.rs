@@ -38,6 +38,7 @@ pub struct WindowInfo {
 pub struct ConfigSummary {
     pub capture_hotkey: String,
     pub capture_edit_hotkey: String,
+    pub capture_upload_hotkey: String,
     pub open_hotkey: String,
     pub save_dir: String,
     pub retention: u32,
@@ -319,5 +320,28 @@ mod tests {
             assert_eq!(parse_tool(tool_name(tool)), Some(tool));
         }
         assert_eq!(parse_tool("nonsense"), None);
+    }
+
+    /// The config summary carries all four hotkeys, not three: an agent
+    /// must be able to see the capture-upload combination from /state.
+    #[test]
+    fn config_summary_serializes_every_hotkey() {
+        let summary = ConfigSummary {
+            capture_hotkey: "Cmd+T".into(),
+            capture_edit_hotkey: "Cmd+Shift+T".into(),
+            capture_upload_hotkey: "Cmd+Alt+T".into(),
+            open_hotkey: "Cmd+O".into(),
+            save_dir: "/tmp/shots".into(),
+            retention: 30,
+        };
+        let json = serde_json::to_value(&summary).unwrap();
+        for key in [
+            "capture_hotkey",
+            "capture_edit_hotkey",
+            "capture_upload_hotkey",
+            "open_hotkey",
+        ] {
+            assert!(json.get(key).is_some(), "config summary lacks {key}");
+        }
     }
 }
