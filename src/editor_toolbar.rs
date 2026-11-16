@@ -31,7 +31,7 @@ use objc2_quartz_core::CALayer;
 
 use crate::editor::arrow;
 use crate::editor::render;
-use crate::editor::{EditorDoc, Point, Rgba};
+use crate::editor::{Element, Point, Rgba};
 use crate::plates::{
     animate_plate_changes, center_toolbar_layers, disc, plate, DISC_LAYER_NAME, HOVER_BG,
     PLATE_LAYER_NAME, SWATCH_DISC, SWATCH_RING, SWATCH_RING_HOVER, TOOLBAR_PLATE_SIZE,
@@ -572,29 +572,27 @@ pub struct ToolbarState {
     pub file_label: String,
 }
 
-/// The pure reduction from the document state to the toolbar snapshot:
-/// what the strip displays is a function of the journal (undo/redo
-/// availability), the selection (a stroke-bearing element pins the slider
-/// to its own width, clamped into the slider's range) and the window-side
-/// pass-throughs (tool, current width for new elements, color, file name,
-/// the open text input's size, the leafing availability per direction —
-/// counted by the window off the folder listing, not here). No document —
-/// no history, an empty label.
+/// The pure reduction to the toolbar snapshot: what the strip displays is
+/// a function of the history flags (undo/redo availability, read by the
+/// window off the shot), the selected element (a stroke-bearing one pins
+/// the slider to its own width, clamped into the slider's range) and the
+/// window-side pass-throughs (tool, current width for new elements,
+/// color, file name, the open text input's size, the leafing availability
+/// per direction — counted by the window off the folder listing, not
+/// here). No shot — no history, an empty label.
 pub fn toolbar_state(
-    doc: Option<&EditorDoc>,
+    can_undo: bool,
+    can_redo: bool,
+    selected: Option<&Element>,
     file_label: String,
     tool: Option<Tool>,
     stroke_width: f64,
     color: Rgba,
-    selection: Option<u64>,
     text_input: Option<f64>,
     can_page_prev: bool,
     can_page_next: bool,
     uploading: bool,
 ) -> ToolbarState {
-    let (can_undo, can_redo) = doc
-        .map(|doc| (doc.can_undo(), doc.can_redo()))
-        .unwrap_or((false, false));
     let (slider_value, slider_range) = match text_input {
         // The slider's text mode: it rides the open input's font size on
         // the text range, and a stroked selection does not pinch it — the
@@ -604,8 +602,7 @@ pub fn toolbar_state(
             (TEXT_SIZE_MIN, TEXT_SIZE_MAX),
         ),
         None => {
-            let value = selection
-                .and_then(|id| doc.and_then(|doc| doc.element(id)))
+            let value = selected
                 .and_then(|el| el.stroke_width())
                 .map(|width| width.clamp(STROKE_MIN, STROKE_MAX))
                 .unwrap_or(stroke_width);
@@ -1674,16 +1671,7 @@ fn callout_icon() -> Retained<NSImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{Command, Element, ElementKind};
-    use objc2_core_graphics::CGBitmapContextCreateImage;
-
-    /// A tiny document with a real (blank) base image, so the reduction
-    /// and the journal run without a window.
-    fn test_doc() -> EditorDoc {
-        let ctx = render::bitmap_context(4, 4).expect("bitmap context");
-        let image = CGBitmapContextCreateImage(Some(&ctx)).expect("bitmap image");
-        EditorDoc::new(Retained::from(image))
-    }
+    use crate::editor::{ElementKind, Point};
 
     fn arrow_element(id: u64, width: f64) -> Element {
         Element {
@@ -1697,42 +1685,44 @@ mod tests {
         }
     }
 
+    fn text_element(id: u64) -> Element {
+        Element {
+            id,
+            kind: ElementKind::Text {
+                origin: Point::new(1.0, 1.0),
+                text: "hi".to_string(),
+                color: [0.0, 0.0, 0.0, 1.0],
+                size: 32.0,
+            },
+        }
+    }
+
     #[test]
-    fn reduction_tracks_undo_redo_from_the_journal() {
-        let mut doc = test_doc();
-        let state = toolbar_state(Some(&doc), String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, true, false);
+    fn reduction_reports_the_history_flags() {
+        let state = toolbar_state(false, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, true, true, false);
         assert!(!state.can_undo);
         assert!(!state.can_redo);
 
-        let id = doc.next_element_id();
-        doc.apply(Command::AddElement(arrow_element(id, 4.0)));
-        let state = toolbar_state(Some(&doc), String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, true, false);
+        let state = toolbar_state(true, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, true, true, false);
         assert!(state.can_undo);
         assert!(!state.can_redo);
 
-        doc.undo();
-        let state = toolbar_state(Some(&doc), String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, true, false);
+        let state = toolbar_state(false, true, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, true, true, false);
         assert!(!state.can_undo);
         assert!(state.can_redo);
-
-        doc.redo();
-        let state = toolbar_state(Some(&doc), String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, true, false);
-        assert!(state.can_undo);
-        assert!(!state.can_redo);
     }
 
     #[test]
     fn reduction_pins_slider_to_stroked_selection() {
-        let mut doc = test_doc();
-        let id = doc.next_element_id();
-        doc.apply(Command::AddElement(arrow_element(id, 7.0)));
+        let selected = arrow_element(1, 7.0);
         let state = toolbar_state(
-            Some(&doc),
+            true,
+            false,
+            Some(&selected),
             "shot.png".to_string(),
             Some(Tool::Arrow),
             3.0,
             [0.0, 0.0, 1.0, 1.0],
-            Some(id),
             None,
             true,
             true,
@@ -1749,55 +1739,40 @@ mod tests {
 
     #[test]
     fn reduction_clamps_the_pinned_width_into_the_slider_range() {
-        let mut doc = test_doc();
-        let high = doc.next_element_id();
-        doc.apply(Command::AddElement(arrow_element(high, 99.0)));
-        let state = toolbar_state(Some(&doc), String::new(), None, 3.0, [1.0; 4], Some(high), None, true, true, false);
+        let high = arrow_element(1, 99.0);
+        let state = toolbar_state(true, false, Some(&high), String::new(), None, 3.0, [1.0; 4], None, true, true, false);
         assert_eq!(state.slider_value, STROKE_MAX);
 
-        doc.undo();
-        let low = doc.next_element_id();
-        doc.apply(Command::AddElement(arrow_element(low, 0.2)));
-        let state = toolbar_state(Some(&doc), String::new(), None, 3.0, [1.0; 4], Some(low), None, true, true, false);
+        let low = arrow_element(2, 0.2);
+        let state = toolbar_state(true, false, Some(&low), String::new(), None, 3.0, [1.0; 4], None, true, true, false);
         assert_eq!(state.slider_value, STROKE_MIN);
     }
 
     #[test]
     fn reduction_leaves_width_alone_without_a_stroked_selection() {
-        let mut doc = test_doc();
         // A text element carries no stroke: the slider keeps its value.
-        let id = doc.next_element_id();
-        doc.apply(Command::AddElement(Element {
-            id,
-            kind: ElementKind::Text {
-                origin: Point::new(1.0, 1.0),
-                text: "hi".to_string(),
-                color: [0.0, 0.0, 0.0, 1.0],
-                size: 32.0,
-            },
-        }));
-        let state = toolbar_state(Some(&doc), String::new(), None, 5.5, [1.0; 4], Some(id), None, true, true, false);
+        let text = text_element(1);
+        let state = toolbar_state(true, false, Some(&text), String::new(), None, 5.5, [1.0; 4], None, true, true, false);
         assert_eq!(state.slider_value, 5.5);
 
         // No selection at all: same story.
-        let state = toolbar_state(Some(&doc), String::new(), None, 5.5, [1.0; 4], None, None, true, true, false);
+        let state = toolbar_state(true, false, None, String::new(), None, 5.5, [1.0; 4], None, true, true, false);
         assert_eq!(state.slider_value, 5.5);
     }
 
     #[test]
     fn reduction_text_mode_rides_the_open_input_and_ignores_the_selection() {
-        let mut doc = test_doc();
         // A stroked selection would pin the width-mode slider; in text
         // mode the open input's size wins instead.
-        let id = doc.next_element_id();
-        doc.apply(Command::AddElement(arrow_element(id, 7.0)));
+        let selected = arrow_element(1, 7.0);
         let state = toolbar_state(
-            Some(&doc),
+            true,
+            false,
+            Some(&selected),
             String::new(),
             Some(Tool::Text),
             3.0,
             [1.0; 4],
-            Some(id),
             Some(32.0),
             true,
             true,
@@ -1807,19 +1782,20 @@ mod tests {
         assert_eq!(state.slider_range, (TEXT_SIZE_MIN, TEXT_SIZE_MAX));
 
         // A text size outside the range still clamps into it.
-        let state = toolbar_state(Some(&doc), String::new(), None, 3.0, [1.0; 4], None, Some(500.0), true, true, false);
+        let state = toolbar_state(true, false, None, String::new(), None, 3.0, [1.0; 4], Some(500.0), true, true, false);
         assert_eq!(state.slider_value, TEXT_SIZE_MAX);
     }
 
     #[test]
-    fn reduction_without_a_document_has_no_history_and_no_label() {
+    fn reduction_without_a_shot_has_no_history_and_no_label() {
         let state = toolbar_state(
+            false,
+            false,
             None,
             String::new(),
             Some(Tool::Pen),
             DEFAULT_STROKE_WIDTH,
             [1.0; 4],
-            Some(7),
             None,
             true,
             true,
@@ -1828,38 +1804,38 @@ mod tests {
         assert!(!state.can_undo);
         assert!(!state.can_redo);
         assert_eq!(state.file_label, "");
-        // A selection without a document cannot pin anything.
+        // No selection cannot pin anything.
         assert_eq!(state.slider_value, DEFAULT_STROKE_WIDTH);
     }
 
     #[test]
     fn reduction_passes_leafing_availability_through() {
         // The middle of the list: both directions available.
-        let state = toolbar_state(None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, true, false);
+        let state = toolbar_state(false, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, true, true, false);
         assert!(state.can_page_prev);
         assert!(state.can_page_next);
 
         // The oldest shot: the previous direction is out.
-        let state = toolbar_state(None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, false, true, false);
+        let state = toolbar_state(false, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, false, true, false);
         assert!(!state.can_page_prev);
         assert!(state.can_page_next);
 
         // The newest shot: the next direction is out.
-        let state = toolbar_state(None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, false, false);
+        let state = toolbar_state(false, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, true, false, false);
         assert!(state.can_page_prev);
         assert!(!state.can_page_next);
 
         // A single-shot folder, no folder, a shot missing from the listing.
-        let state = toolbar_state(None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, false, false, false);
+        let state = toolbar_state(false, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, false, false, false);
         assert!(!state.can_page_prev);
         assert!(!state.can_page_next);
     }
 
     #[test]
     fn reduction_carries_the_uploading_flag_to_the_button() {
-        let idle = toolbar_state(None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, true, false);
+        let idle = toolbar_state(false, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, true, true, false);
         assert!(!idle.uploading);
-        let in_flight = toolbar_state(None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, None, true, true, true);
+        let in_flight = toolbar_state(false, false, None, String::new(), None, DEFAULT_STROKE_WIDTH, [1.0; 4], None, true, true, true);
         assert!(in_flight.uploading);
     }
 }

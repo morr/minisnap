@@ -13,15 +13,16 @@ use objc2_core_graphics::CGImage;
 use objc2_image_io::CGImageSource;
 
 use super::render;
-use super::{Command, EditorDoc};
+use super::{Command, EditorDoc, Element};
 
 /// An open shot being edited: the document plus everything needed to
-/// persist it. Every applied command (and undo/redo) immediately rewrites
-/// the shot's PNG file and the session journal.
+/// persist it. The document is private and mutates only through the
+/// methods below — every one of them persists, so the file and the
+/// session journal cannot drift from the in-memory state.
 pub struct OpenShot {
-    pub doc: EditorDoc,
+    doc: EditorDoc,
     /// The shot's PNG file in the save folder.
-    pub shot_path: PathBuf,
+    shot_path: PathBuf,
     sessions_root: PathBuf,
 }
 
@@ -61,6 +62,41 @@ impl OpenShot {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
+    }
+
+    /// The shot's PNG file in the save folder.
+    pub fn shot_path(&self) -> &Path {
+        &self.shot_path
+    }
+
+    // Document readers. Mutations have no reader counterpart — they only
+    // go through the apply/undo/redo methods, which persist.
+
+    /// The current base frame (after any crop/resize commands).
+    pub fn base(&self) -> &Retained<CGImage> {
+        self.doc.base()
+    }
+
+    /// The current elements, bottom-most first (paint order).
+    pub fn elements(&self) -> &[Element] {
+        self.doc.elements()
+    }
+
+    pub fn element(&self, id: u64) -> Option<&Element> {
+        self.doc.element(id)
+    }
+
+    /// The next free element id (the redo tail counts).
+    pub fn next_element_id(&self) -> u64 {
+        self.doc.next_element_id()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.doc.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.doc.can_redo()
     }
 
     /// Apply a command and auto-save.
@@ -351,7 +387,7 @@ mod tests {
 
         // First open: no session, the file itself is the original.
         let mut open = OpenShot::open(shot.clone(), &root).expect("open");
-        assert!(!open.doc.can_undo());
+        assert!(!open.can_undo());
         assert_eq!(open.file_name(), "MiniSnap_2026-10-29_12-00-00.png");
 
         // One edit: the file on disk updates immediately.
@@ -365,12 +401,12 @@ mod tests {
             },
         }))
         .expect("apply");
-        assert!(!open.doc.can_redo());
+        assert!(!open.can_redo());
         drop(open);
 
         // "Close and reopen": the history comes back from the session.
         let mut reopened = OpenShot::open(shot.clone(), &root).expect("reopen");
-        assert!(reopened.doc.can_undo(), "history restored");
+        assert!(reopened.can_undo(), "history restored");
         assert_eq!(reopened.doc.applied_log().len(), 1);
 
         // The file on disk shows the arrow: some pixel differs from the
@@ -405,15 +441,15 @@ mod tests {
         }))
         .expect("add");
         open.apply(Command::SetTextSize(1, 48.0)).expect("set size");
-        let before: Vec<Element> = open.doc.elements().to_vec();
+        let before: Vec<Element> = open.elements().to_vec();
         drop(open);
 
         // The persisted journal carries the command; the replay on reopen
         // lands on the same resized, clamped state.
         let mut reopened = OpenShot::open(shot.clone(), &root).expect("reopen");
-        assert!(reopened.doc.can_undo());
+        assert!(reopened.can_undo());
         assert_eq!(reopened.doc.applied_log().len(), 2);
-        assert_eq!(reopened.doc.elements(), before.as_slice());
+        assert_eq!(reopened.elements(), before.as_slice());
     }
 
     #[test]

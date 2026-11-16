@@ -7,7 +7,7 @@
 
 ## 2. Приватный `OpenShot::doc`
 
-- [ ] 2.1 В `src/editor/session.rs` поля `doc` и `shot_path` становятся приватными; добавляются читатели `elements`, `element`, `base`, `next_element_id`, `can_undo`, `can_redo`, `shot_path`. `editor_window.rs` переводится с прямых обращений на читатели; `toolbar_state` (editor_toolbar.rs) берёт плоские входы (`can_undo`, `can_redo`, `Option<&Element>`), её юнит-тесты обновляются без диска; тесты `session.rs` — на читатели, где они есть. Проверка: `cargo test`, `cargo build`; grep по `src/` вне `session.rs` не находит `.doc` и `.shot_path` у `OpenShot`.
+- [x] 2.1 В `src/editor/session.rs` поля `doc` и `shot_path` становятся приватными; добавляются читатели `elements`, `element`, `base`, `next_element_id`, `can_undo`, `can_redo`, `shot_path`. `editor_window.rs` переводится с прямых обращений на читатели; `toolbar_state` (editor_toolbar.rs) берёт плоские входы (`can_undo`, `can_redo`, `Option<&Element>`), её юнит-тесты обновляются без диска; тесты `session.rs` — на читатели, где они есть. Проверка: `cargo test`, `cargo build`; grep по `src/` вне `session.rs` не находит `.doc` и `.shot_path` у `OpenShot`.
 
 ## 3. Доменный скиллс проход
 

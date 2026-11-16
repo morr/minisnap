@@ -401,7 +401,7 @@ impl EditorView {
             .borrow()
             .as_ref()
             .map(|shot| {
-                let base = shot.doc.base();
+                let base = shot.base();
                 (CGImage::width(Some(base)), CGImage::height(Some(base)))
             })
             .unwrap_or((0, 0))
@@ -523,7 +523,7 @@ impl EditorView {
             CGContext::restore_g_state(Some(&cg));
             return;
         };
-        let base = shot.doc.base();
+        let base = shot.base();
         let (iw, ih) = self.image_size();
         if iw == 0 || ih == 0 {
             CGContext::restore_g_state(Some(&cg));
@@ -553,7 +553,7 @@ impl EditorView {
         );
         let machine = ivars.machine.borrow();
         let list = machine.render_list(
-            shot.doc.elements(),
+            shot.elements(),
             Size::new(iw as f64, ih as f64),
         );
         render::draw_elements(&cg, base, &mut ivars.blur_cache.borrow_mut(), ih as f64, &list);
@@ -676,7 +676,7 @@ impl EditorView {
             tool: ivars.tool.get(),
             color: ivars.color.get(),
             stroke_width: ivars.stroke_width.get(),
-            elements: shot_guard.as_ref().map(|shot| shot.doc.elements()).unwrap_or(&[]),
+            elements: shot_guard.as_ref().map(|shot| shot.elements()).unwrap_or(&[]),
             frame: ivars.machine.borrow().current_frame(),
             handle_tolerance: tolerance,
         };
@@ -756,7 +756,7 @@ impl EditorView {
             .shot
             .borrow()
             .as_ref()
-            .map(|shot| shot.doc.next_element_id())
+            .map(|shot| shot.next_element_id())
             .unwrap_or(0);
         let Some(mut outcome) = ivars.machine.borrow_mut().up(point, next_id) else {
             return;
@@ -817,7 +817,7 @@ impl EditorView {
             .shot
             .borrow()
             .as_ref()
-            .and_then(|shot| shot.doc.element(id))
+            .and_then(|shot| shot.element(id))
             .is_some_and(|el| el.is_textlike());
         if !editable {
             return false;
@@ -872,7 +872,7 @@ impl EditorView {
         let Some(shot) = shot_guard.as_ref() else {
             return;
         };
-        let Some(image) = render::render_composite(shot.doc.base(), shot.doc.elements()) else {
+        let Some(image) = render::render_composite(shot.base(), shot.elements()) else {
             crate::log!("editor: failed to render the composite for copying");
             return;
         };
@@ -946,7 +946,7 @@ impl EditorView {
                 .shot
                 .borrow()
                 .as_ref()
-                .is_some_and(|shot| shot.doc.element(id).is_some())
+                .is_some_and(|shot| shot.element(id).is_some())
         });
         let plan = sync::sync_plan(made_element, size_before, size_after, selection_alive);
         if plan.selection == sync::Selection::Clear {
@@ -962,7 +962,7 @@ impl EditorView {
                     .shot
                     .borrow()
                     .as_ref()
-                    .and_then(|shot| shot.doc.element(id))
+                    .and_then(|shot| shot.element(id))
                     .and_then(|el| el.stroke_width())
             });
             if let Some(width) = width {
@@ -1000,15 +1000,20 @@ impl EditorView {
         // cache does not know (deleted, no folder, empty folder) — both
         // disabled.
         let (can_page_prev, can_page_next) = ivars.shots.borrow().neighbors();
+        let selected = ivars
+            .selection
+            .get()
+            .and_then(|id| shot.as_ref().and_then(|shot| shot.element(id)));
         let state = crate::editor_toolbar::toolbar_state(
-            shot.as_ref().map(|shot| &shot.doc),
+            shot.as_ref().is_some_and(|shot| shot.can_undo()),
+            shot.as_ref().is_some_and(|shot| shot.can_redo()),
+            selected,
             shot.as_ref()
                 .map(|shot| shot.file_name())
                 .unwrap_or_default(),
             ivars.tool.get(),
             ivars.stroke_width.get(),
             ivars.color.get(),
-            ivars.selection.get(),
             text_input,
             can_page_prev,
             can_page_next,
@@ -1030,7 +1035,7 @@ impl EditorView {
         EditorState {
             shot_path: shot
                 .as_ref()
-                .map(|shot| shot.shot_path.display().to_string())
+                .map(|shot| shot.shot_path().display().to_string())
                 .unwrap_or_default(),
             file_label: state.file_label,
             tool: ivars
@@ -1056,7 +1061,7 @@ impl EditorView {
             }),
             elements: shot
                 .as_ref()
-                .map(|shot| shot.doc.elements().to_vec())
+                .map(|shot| shot.elements().to_vec())
                 .unwrap_or_default(),
         }
     }
@@ -1110,7 +1115,7 @@ impl EditorView {
                 .shot
                 .borrow()
                 .as_ref()
-                .is_some_and(|shot| shot.doc.element(id).is_some());
+                .is_some_and(|shot| shot.element(id).is_some());
             if !exists {
                 return Err(format!("editor: no element with id {id}"));
             }
@@ -1174,7 +1179,7 @@ impl EditorView {
                     .shot
                     .borrow()
                     .as_ref()
-                    .is_some_and(|shot| shot.doc.element(id).is_some_and(|el| el.is_textlike()));
+                    .is_some_and(|shot| shot.element(id).is_some_and(|el| el.is_textlike()));
                 if !is_text {
                     return Err(format!("editor: element {id} does not exist or is not a text/callout"));
                 }
@@ -1189,14 +1194,14 @@ impl EditorView {
                     .shot
                     .borrow()
                     .as_ref()
-                    .is_some_and(|shot| crate::editor::hit_test::top_hit(shot.doc.elements(), point).is_some());
+                    .is_some_and(|shot| crate::editor::hit_test::top_hit(shot.elements(), point).is_some());
                 if occupied {
                     return Err(format!("editor: point ({x},{y}) is occupied by an element; pick an empty spot or edit that element"));
                 }
                 let shot_guard = ivars.shot.borrow();
                 let ctx = self.agent_down_ctx(
                     Some(Tool::Text),
-                    shot_guard.as_ref().map(|shot| shot.doc.elements()).unwrap_or(&[]),
+                    shot_guard.as_ref().map(|shot| shot.elements()).unwrap_or(&[]),
                 );
                 let outcome = ivars.machine.borrow_mut().down(ctx, point);
                 drop(shot_guard);
@@ -1224,7 +1229,7 @@ impl EditorView {
                     .shot
                     .borrow()
                     .as_ref()
-                    .is_some_and(|shot| crate::editor::hit_test::top_hit(shot.doc.elements(), from).is_some());
+                    .is_some_and(|shot| crate::editor::hit_test::top_hit(shot.elements(), from).is_some());
                 if occupied {
                     return Err(format!(
                         "editor: callout base ({fx},{fy}) is occupied by an element"
@@ -1234,12 +1239,12 @@ impl EditorView {
                     .shot
                     .borrow()
                     .as_ref()
-                    .map(|shot| shot.doc.next_element_id())
+                    .map(|shot| shot.next_element_id())
                     .unwrap_or(0);
                 let shot_guard = ivars.shot.borrow();
                 let ctx = self.agent_down_ctx(
                     Some(Tool::Callout),
-                    shot_guard.as_ref().map(|shot| shot.doc.elements()).unwrap_or(&[]),
+                    shot_guard.as_ref().map(|shot| shot.elements()).unwrap_or(&[]),
                 );
                 let outcome = {
                     let mut machine = ivars.machine.borrow_mut();
@@ -1314,7 +1319,7 @@ impl EditorView {
         let Some(shot) = shot.as_ref() else {
             return Err("editor: no document open".into());
         };
-        let image = render::render_composite(shot.doc.base(), shot.doc.elements())
+        let image = render::render_composite(shot.base(), shot.elements())
             .ok_or("editor: composite render failed")?;
         crate::output::encode_png_atomic(&image, path)?;
         Ok((
@@ -1404,7 +1409,7 @@ impl EditorView {
         let shot_guard = ivars.shot.borrow();
         let elements: &[Element] = shot_guard
             .as_ref()
-            .map(|shot| shot.doc.elements())
+            .map(|shot| shot.elements())
             .unwrap_or(&[]);
         let kind = ivars
             .machine
@@ -1447,7 +1452,7 @@ impl EditorView {
             let shot_guard = ivars.shot.borrow();
             let elements: &[Element] = shot_guard
                 .as_ref()
-                .map(|shot| shot.doc.elements())
+                .map(|shot| shot.elements())
                 .unwrap_or(&[]);
             ivars.machine.borrow_mut().begin_text(target, elements);
         }
@@ -1588,9 +1593,9 @@ impl EditorView {
             return;
         };
         let command = ivars.machine.borrow_mut().commit_text(
-            shot.doc.elements(),
+            shot.elements(),
             Size::new(iw as f64, ih as f64),
-            shot.doc.next_element_id(),
+            shot.next_element_id(),
         );
         drop(shot_slot);
         // The command lands through the apply-and-sync entry: an emptied
@@ -1889,7 +1894,7 @@ impl EditorView {
         self.ivars()
             .shots
             .borrow_mut()
-            .refresh(Some(shot.shot_path.clone()));
+            .refresh(Some(shot.shot_path().to_path_buf()));
         *self.ivars().shot.borrow_mut() = Some(shot);
         self.ivars().density.set(name_density(&file_name));
         self.ivars().selection.set(None);
@@ -1964,7 +1969,7 @@ impl EditorView {
                     .shot
                     .borrow()
                     .as_ref()
-                    .map(|shot| shot.shot_path.clone());
+                    .map(|shot| shot.shot_path().to_path_buf());
                 let on_upload = self.ivars().on_upload.borrow();
                 if let (Some(path), Some(on_upload)) = (shot_path, on_upload.as_ref()) {
                     on_upload(&path);
@@ -1986,7 +1991,7 @@ impl EditorView {
                             .shot
                             .borrow()
                             .as_ref()
-                            .and_then(|shot| shot.doc.element(id))
+                            .and_then(|shot| shot.element(id))
                             .is_some_and(|el| el.stroke_width().is_some());
                         if strokeable {
                             let result = self
@@ -2014,7 +2019,7 @@ impl EditorView {
                             .shot
                             .borrow()
                             .as_ref()
-                            .and_then(|shot| shot.doc.element(id))
+                            .and_then(|shot| shot.element(id))
                             .is_some_and(|el| el.recolorable());
                     if recolorable {
                         let result = self
@@ -2250,7 +2255,7 @@ impl EditorWindow {
             .shot
             .borrow()
             .as_ref()
-            .map(|shot| shot.shot_path.clone())
+            .map(|shot| shot.shot_path().to_path_buf())
     }
 
     /// Whether an upload is in flight (the Upload button's in-flight tile).
