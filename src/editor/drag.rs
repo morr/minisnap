@@ -609,6 +609,13 @@ impl DragMachine {
                     outcome.signal = Some(Signal::BeginText(target));
                     return Some(outcome);
                 }
+                // Drag rects keep the press point as origin and may carry
+                // negative sizes (drawing up/left); the journal stores the
+                // standardized rect.
+                let mut kind = kind;
+                if let ElementKind::Rect { rect, .. } | ElementKind::Blur { rect } = &mut kind {
+                    *rect = rect.standardize();
+                }
                 // The fresh element stays unselected: drawing must not end
                 // in markers and a snapped slider — a click selects it.
                 outcome.command = Some(Command::AddElement(Element { id: next_id, kind }));
@@ -1101,6 +1108,28 @@ mod tests {
         }
         // The fresh element stays unselected: no markers after drawing.
         assert_eq!(outcome.signal, None);
+    }
+
+    #[test]
+    fn upleft_draw_commits_a_standard_rect() {
+        // Drawing up-left keeps the press point as the rect origin with
+        // negative sizes while dragging; the committed rect is standard.
+        for tool in [Tool::Rect, Tool::Blur] {
+            let mut machine = DragMachine::new();
+            let elements: Vec<Element> = Vec::new();
+            machine.down(tool_ctx(ctx(&elements), tool), pt(40.0, 30.0));
+            machine.drag_to(pt(10.0, 8.0));
+            let outcome = machine.up(pt(10.0, 8.0), 1).expect("drag was active");
+            let el = assert_add(outcome.command, 1);
+            let rect = match el.kind {
+                ElementKind::Rect { rect, .. } | ElementKind::Blur { rect } => rect,
+                other => panic!("expected a rect element, got {other:?}"),
+            };
+            assert_eq!(
+                (rect.x, rect.y, rect.width, rect.height),
+                (10.0, 8.0, 30.0, 22.0)
+            );
+        }
     }
 
     #[test]

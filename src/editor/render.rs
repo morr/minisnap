@@ -102,7 +102,13 @@ fn draw_element(ctx: &CGContext, base: &CGImage, element: &Element) {
             super::text::draw_text(ctx, *anchor, text, *color, *size);
         }
         ElementKind::Blur { rect } => {
-            if let Some(blurred) = pixelate_region(base, *rect) {
+            // Negative drag sizes (drawing up/left) normalize to a proper
+            // rect: the crop and the draw must place the same rect — the
+            // draw rejects negative sizes and would skip the mosaic.
+            // Committed elements are already standard; legacy journals
+            // may still carry raw drag rects.
+            let rect = rect.standardize();
+            if let Some(blurred) = pixelate_region(base, rect) {
                 draw_image_upright(
                     ctx,
                     &blurred,
@@ -383,5 +389,39 @@ mod tests {
         // original had noise.
         assert_ne!(pixel(&bytes, 64, 0, 0), pixel(&bytes, 64, 15, 15));
         assert_eq!(pixel(&bytes, 64, 0, 0), pixel(&bytes, 64, 5, 5));
+    }
+
+    #[test]
+    fn composite_blurs_a_negative_size_rect() {
+        // A drag up-left leaves the press point as the rect origin with
+        // negative sizes; the mosaic must still cover the standardized rect
+        // (legacy journals store such rects).
+        let base = noisy_frame(64, 64);
+        let element = Element {
+            id: 1,
+            kind: ElementKind::Blur {
+                rect: Rect::new(32.0, 40.0, -28.0, -32.0),
+            },
+        };
+        let composite = render_composite(&base, &[element]).expect("composite");
+        let orig = pixel_bytes(&base);
+        let bytes = pixel_bytes(&composite);
+        // The standardized rect is (4, 8, 28, 32): outside it nothing
+        // changes…
+        assert_eq!(
+            pixel(&bytes, 64, 60, 60),
+            pixel(&orig, 64, 60, 60),
+            "pixel outside the blur region changed"
+        );
+        // …inside, the mosaic covers the noise.
+        let mut diffs = 0;
+        for y in 8..40usize {
+            for x in 4..32usize {
+                if pixel(&bytes, 64, x, y) != pixel(&orig, 64, x, y) {
+                    diffs += 1;
+                }
+            }
+        }
+        assert!(diffs > 0, "pixelation left the region unchanged");
     }
 }
