@@ -31,7 +31,7 @@ use objc2_quartz_core::CALayer;
 
 use crate::editor::arrow;
 use crate::editor::render;
-use crate::editor::{EditorDoc, ElementKind, Point, Rgba};
+use crate::editor::{EditorDoc, Point, Rgba};
 use crate::plates::{
     animate_plate_changes, center_toolbar_layers, disc, plate, DISC_LAYER_NAME, HOVER_BG,
     PLATE_LAYER_NAME, SWATCH_DISC, SWATCH_RING, SWATCH_RING_HOVER, TOOLBAR_PLATE_SIZE,
@@ -606,7 +606,7 @@ pub fn toolbar_state(
         None => {
             let value = selection
                 .and_then(|id| doc.and_then(|doc| doc.element(id)))
-                .and_then(|el| stroke_width_of(&el.kind))
+                .and_then(|el| el.stroke_width())
                 .map(|width| width.clamp(STROKE_MIN, STROKE_MAX))
                 .unwrap_or(stroke_width);
             (value, (STROKE_MIN, STROKE_MAX))
@@ -623,19 +623,6 @@ pub fn toolbar_state(
         can_page_next,
         uploading,
         file_label,
-    }
-}
-
-/// The stroke width of an element the width slider styles; None for kinds
-/// without one (text, blur) — a callout's width is its pointer's stroke.
-pub(crate) fn stroke_width_of(kind: &ElementKind) -> Option<f64> {
-    match kind {
-        ElementKind::Arrow { width, .. }
-        | ElementKind::Rect { width, .. }
-        | ElementKind::Line { width, .. }
-        | ElementKind::Pen { width, .. }
-        | ElementKind::Callout { width, .. } => Some(*width),
-        _ => None,
     }
 }
 
@@ -1687,7 +1674,7 @@ fn callout_icon() -> Retained<NSImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{Command, Element};
+    use crate::editor::{Command, Element, ElementKind};
     use objc2_core_graphics::CGBitmapContextCreateImage;
 
     /// A tiny document with a real (blank) base image, so the reduction

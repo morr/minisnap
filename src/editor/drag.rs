@@ -994,7 +994,7 @@ fn id_is_textlike(elements: &[Element], id: u64) -> bool {
     elements
         .iter()
         .find(|el| el.id == id)
-        .is_some_and(|el| matches!(el.kind, ElementKind::Text { .. } | ElementKind::Callout { .. }))
+        .is_some_and(|el| el.is_textlike())
 }
 
 #[cfg(test)]

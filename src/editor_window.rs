@@ -38,8 +38,8 @@ use crate::editor::{
 use crate::editor_arrow_tuner::{arrow_tuner_panel, ARROW_PARAM_SPECS};
 use crate::agent_proto::EditorState;
 use crate::editor_toolbar::{
-    stroke_width_of, COLOR_PRESETS, DEFAULT_STROKE_WIDTH, ToolbarEvent, ToolbarState,
-    ToolbarView, Tool, TOOLBAR_HEIGHT,
+    COLOR_PRESETS, DEFAULT_STROKE_WIDTH, ToolbarEvent, ToolbarState, ToolbarView, Tool,
+    TOOLBAR_HEIGHT,
 };
 
 /// Checkerboard cell of the transparent-backdrop fill, in points: the
@@ -648,27 +648,13 @@ impl EditorView {
             return;
         };
         let to_point = |p: Point| -> CGPoint { self.pixel_to_view(p) };
-        let points: Vec<CGPoint> = match &element.kind {
-            ElementKind::Arrow { a, b, .. } | ElementKind::Line { a, b, .. } => {
-                vec![to_point(*a), to_point(*b)]
-            }
-            ElementKind::Callout { tip, anchor, .. } => vec![to_point(*tip), to_point(*anchor)],
-            ElementKind::Rect { rect, .. } => rect_corners(*rect).map(to_point).to_vec(),
-            ElementKind::Blur { rect } => rect_corners(*rect).map(to_point).to_vec(),
-            ElementKind::Text { origin, text, size, .. } => {
-                match crate::editor::hit_test::text_bounds(*origin, text, *size) {
-                    Some(bbox) => rect_corners(bbox).map(to_point).to_vec(),
-                    None => Vec::new(),
-                }
-            }
-            ElementKind::Pen { points: trace, .. } => {
-                // Endpoint dots only; the trace itself is the shape.
-                match (trace.first(), trace.last()) {
-                    (Some(first), Some(last)) => vec![to_point(*first), to_point(*last)],
-                    _ => Vec::new(),
-                }
-            }
-        };
+        let mut points: Vec<CGPoint> =
+            element.endpoints().into_iter().map(to_point).collect();
+        // Kinds with a rectangular footprint carry corner handles instead
+        // of (or alongside) endpoint dots.
+        if let Some(bbox) = element.block_rect() {
+            points.extend(rect_corners(bbox).map(to_point));
+        }
         for p in points {
             let r = MARKER_RADIUS_PT;
             let marker_rect =
@@ -832,9 +818,7 @@ impl EditorView {
             .borrow()
             .as_ref()
             .and_then(|shot| shot.doc.element(id))
-            .is_some_and(|el| {
-                matches!(el.kind, ElementKind::Text { .. } | ElementKind::Callout { .. })
-            });
+            .is_some_and(|el| el.is_textlike());
         if !editable {
             return false;
         }
@@ -979,7 +963,7 @@ impl EditorView {
                     .borrow()
                     .as_ref()
                     .and_then(|shot| shot.doc.element(id))
-                    .and_then(|el| stroke_width_of(&el.kind))
+                    .and_then(|el| el.stroke_width())
             });
             if let Some(width) = width {
                 ivars.stroke_width.set(width);
@@ -1190,11 +1174,7 @@ impl EditorView {
                     .shot
                     .borrow()
                     .as_ref()
-                    .is_some_and(|shot| {
-                        shot.doc
-                            .element(id)
-                            .is_some_and(|el| matches!(el.kind, ElementKind::Text { .. } | ElementKind::Callout { .. }))
-                    });
+                    .is_some_and(|shot| shot.doc.element(id).is_some_and(|el| el.is_textlike()));
                 if !is_text {
                     return Err(format!("editor: element {id} does not exist or is not a text/callout"));
                 }
@@ -2007,7 +1987,7 @@ impl EditorView {
                             .borrow()
                             .as_ref()
                             .and_then(|shot| shot.doc.element(id))
-                            .is_some_and(|el| stroke_width_of(&el.kind).is_some());
+                            .is_some_and(|el| el.stroke_width().is_some());
                         if strokeable {
                             let result = self
                                 .ivars()
@@ -2028,14 +2008,14 @@ impl EditorView {
                 // A picked preset recolors the selected element (blur,
                 // which has no color, is skipped so undo never holds a
                 // no-op step).
-                if let Some(id) = self.ivars().selection.get() {
-                    let recolorable = self
-                        .ivars()
-                        .shot
-                        .borrow()
-                        .as_ref()
-                        .and_then(|shot| shot.doc.element(id))
-                        .is_some_and(|el| !matches!(el.kind, ElementKind::Blur { .. }));
+                    if let Some(id) = self.ivars().selection.get() {
+                        let recolorable = self
+                            .ivars()
+                            .shot
+                            .borrow()
+                            .as_ref()
+                            .and_then(|shot| shot.doc.element(id))
+                            .is_some_and(|el| el.recolorable());
                     if recolorable {
                         let result = self
                             .ivars()
