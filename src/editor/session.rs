@@ -192,12 +192,17 @@ pub fn save(
 }
 
 /// Store the pristine frame of a session (once per session, at open).
+/// Runs retention: the session directory exists from this moment on,
+/// edits or not — the "at most 50 sessions" limit is enforced at every
+/// place a session is created, not only where a journal is written.
 pub fn store_original(root: &Path, shot_path: &Path, original: &CGImage) -> io::Result<()> {
     let dir = session_dir(root, shot_path);
     fs::create_dir_all(&dir)?;
     write_atomic(&dir.join("original.tmp"), &dir.join("original.png"), |path| {
         crate::output::encode_png(original, path).map_err(io::Error::other)
-    })
+    })?;
+    enforce_retention(root, MAX_SESSIONS);
+    Ok(())
 }
 
 /// Rewrite the command journal of a session and run retention.
@@ -428,6 +433,30 @@ mod tests {
         assert!(!root.join("MiniSnap_2026-10-29_12-01-00").exists(), "second oldest gone");
         assert!(root
             .join(format!("MiniSnap_2026-10-29_12-{:02}-00", MAX_SESSIONS + extra - 1))
+            .exists(), "newest kept");
+    }
+
+    #[test]
+    fn store_original_keeps_the_session_limit() {
+        let root = tmp_root("store-original-retention");
+        let frame = solid_frame(32, 32);
+        let extra = 2;
+        // Open MAX+2 sessions without a single edit — only originals are
+        // stored. Sequential creation with a small pause: strictly
+        // increasing dir mtimes (std cannot set a directory's mtime).
+        for i in 0..(MAX_SESSIONS + extra) {
+            let shot = PathBuf::from(format!("MiniSnap_2026-10-29_13-{i:02}-00.png"));
+            store_original(&root, &shot, &frame).expect("store original");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let left = fs::read_dir(&root).unwrap().count();
+        assert_eq!(left, MAX_SESSIONS);
+        assert!(
+            !root.join("MiniSnap_2026-10-29_13-00-00").exists(),
+            "oldest gone"
+        );
+        assert!(root
+            .join(format!("MiniSnap_2026-10-29_13-{:02}-00", MAX_SESSIONS + extra - 1))
             .exists(), "newest kept");
     }
 }
