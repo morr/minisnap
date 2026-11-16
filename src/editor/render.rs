@@ -2,6 +2,7 @@
 //! CoreGraphics. Selection markers and any other UI chrome never render
 //! here — a composite is exactly what a saved file or the pasteboard gets.
 
+use objc2::rc::Retained;
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
@@ -35,7 +36,10 @@ pub(crate) fn bitmap_context(width: usize, height: usize) -> Option<CFRetained<C
 
 /// Render the base frame with all elements into a standalone image at the
 /// base's pixel size.
-pub fn render_composite(base: &CGImage, elements: &[Element]) -> Option<CFRetained<CGImage>> {
+pub fn render_composite(
+    base: &Retained<CGImage>,
+    elements: &[Element],
+) -> Option<CFRetained<CGImage>> {
     let (w, h) = (CGImage::width(Some(base)), CGImage::height(Some(base)));
     let ctx = bitmap_context(w, h)?;
     CGContext::draw_image(
@@ -43,26 +47,34 @@ pub fn render_composite(base: &CGImage, elements: &[Element]) -> Option<CFRetain
         CGRect::new(CGPoint::ZERO, CGSize::new(w as f64, h as f64)),
         Some(base),
     );
-    draw_elements(&ctx, base, h as f64, elements);
+    draw_elements(&ctx, base, &mut BlurCache::default(), h as f64, elements);
     CGBitmapContextCreateImage(Some(&ctx))
 }
 
 /// Draw the elements onto a context whose user space is the base image's
 /// pixel space: 1 unit = 1 pixel, origin at the image's top-left, Y down.
-/// `base` feeds the blur elements (they pixelate the frame beneath them);
-/// `image_height` is the image height in user units (pixels). The context
-/// is flipped here, so callers pass an untransformed context.
-pub fn draw_elements(ctx: &CGContext, base: &CGImage, image_height: f64, elements: &[Element]) {
+/// `base` feeds the blur elements (they pixelate the frame beneath them)
+/// and `blur` caches that pixelation: pass a long-lived cache to amortize
+/// across redraws, or a fresh one for a single-shot render. `image_height`
+/// is the image height in user units (pixels). The context is flipped
+/// here, so callers pass an untransformed context.
+pub fn draw_elements(
+    ctx: &CGContext,
+    base: &Retained<CGImage>,
+    blur: &mut BlurCache,
+    image_height: f64,
+    elements: &[Element],
+) {
     CGContext::save_g_state(Some(ctx));
     CGContext::translate_ctm(Some(ctx), 0.0, image_height);
     CGContext::scale_ctm(Some(ctx), 1.0, -1.0);
     for element in elements {
-        draw_element(ctx, base, element);
+        draw_element(ctx, base, blur, element);
     }
     CGContext::restore_g_state(Some(ctx));
 }
 
-fn draw_element(ctx: &CGContext, base: &CGImage, element: &Element) {
+fn draw_element(ctx: &CGContext, base: &Retained<CGImage>, blur: &mut BlurCache, element: &Element) {
     match &element.kind {
         ElementKind::Arrow { a, b, color, width } => {
             super::arrow::draw_arrow(ctx, *a, *b, *color, *width)
@@ -116,8 +128,8 @@ fn draw_element(ctx: &CGContext, base: &CGImage, element: &Element) {
             // The mosaic is one stable image of the whole frame; the region
             // is a window onto it, so moving or resizing never re-lays the
             // blocks.
-            let Some(mosaic) = pixelate_full(base) else { return };
-            let Some(region) = crate::output::crop(&mosaic, cg_rect(rect)) else {
+            let Some(mosaic) = blur.mosaic(base) else { return };
+            let Some(region) = crate::output::crop(mosaic, cg_rect(rect)) else {
                 return;
             };
             draw_image_upright(
@@ -191,6 +203,33 @@ pub fn pixelate_full(base: &CGImage) -> Option<CFRetained<CGImage>> {
         Some(&small_image),
     );
     CGBitmapContextCreateImage(Some(&big))
+}
+
+/// A lazily built full-frame mosaic, amortized across renders. The cache
+/// holds the base it was built from: a doc replay that swaps the base
+/// (crop, resize, undo) misses and rebuilds once; while the base stays,
+/// every redraw reuses the same image.
+#[derive(Default)]
+pub struct BlurCache {
+    base: Option<Retained<CGImage>>,
+    mosaic: Option<Retained<CGImage>>,
+}
+
+impl BlurCache {
+    /// The frame-anchored mosaic of `base`, building it on a miss.
+    fn mosaic(&mut self, base: &Retained<CGImage>) -> Option<&CGImage> {
+        let hit = self
+            .base
+            .as_ref()
+            .is_some_and(|cached| std::ptr::eq::<CGImage>(&**cached, &**base));
+        if !hit {
+            // Build first, then drop the old pair: a same-address collision
+            // between the dying and the new mosaic is impossible.
+            self.mosaic = pixelate_full(base).map(|m| m.into());
+            self.base = Some(base.clone());
+        }
+        self.mosaic.as_deref()
+    }
 }
 
 /// Intersect `rect` with `bounds` (both standardized); an empty result reads
@@ -534,5 +573,34 @@ mod tests {
                 assert!(px[2] > 200 && px[0] < 100, "uniform blue at ({x},{y}): {px:?}");
             }
         }
+    }
+
+    #[test]
+    fn blur_cache_reuses_until_the_base_changes() {
+        let a = noisy_frame(64, 64);
+        let b = noisy_frame(32, 48);
+        let mut cache = BlurCache::default();
+        let mosaic_addr = |cache: &mut BlurCache, base: &Retained<CGImage>| {
+            std::ptr::from_ref(cache.mosaic(base).expect("mosaic")) as usize
+        };
+
+        // The same base reuses the built mosaic object…
+        let a1 = mosaic_addr(&mut cache, &a);
+        let a2 = mosaic_addr(&mut cache, &a);
+        assert_eq!(a1, a2, "same base must reuse the mosaic");
+
+        // …a different base rebuilds — its mosaic carries the new base's
+        // size (the two objects coexist mid-swap, so the addresses differ)…
+        let b1 = mosaic_addr(&mut cache, &b);
+        assert_ne!(a1, b1, "a new base must rebuild");
+        let mb = cache.mosaic(&b).expect("mosaic");
+        assert_eq!(
+            (CGImage::width(Some(mb)), CGImage::height(Some(mb))),
+            (32, 48)
+        );
+
+        // …and returning to the first base rebuilds its mosaic again.
+        let ma = cache.mosaic(&a).expect("mosaic");
+        assert_eq!(CGImage::width(Some(ma)), 64);
     }
 }

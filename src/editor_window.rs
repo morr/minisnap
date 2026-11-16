@@ -554,7 +554,7 @@ impl EditorView {
             shot.doc.elements(),
             Size::new(iw as f64, ih as f64),
         );
-        render::draw_elements(&cg, base, ih as f64, &list);
+        render::draw_elements(&cg, base, &mut render::BlurCache::default(), ih as f64, &list);
         drop(machine);
         CGContext::restore_g_state(Some(&cg));
 

@@ -315,7 +315,13 @@ mod tests {
             CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 150.0)),
             Some(&base),
         );
-        super::super::render::draw_elements(&ctx, &base, 150.0, std::slice::from_ref(&element));
+        super::super::render::draw_elements(
+            &ctx,
+            &base,
+            &mut super::super::render::BlurCache::default(),
+            150.0,
+            std::slice::from_ref(&element),
+        );
         let two_x = CGBitmapContextCreateImage(Some(&ctx)).expect("2x image");
         let top2 = ink_top(&pixel_bytes(&two_x), 400, 300) / 2.0;
 

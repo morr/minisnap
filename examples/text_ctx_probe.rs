@@ -3,12 +3,12 @@
 //! AppKit bitmap-rep context (the nature of the window backing and of
 //! `cacheDisplayInRect`)? Prints both ink tops in image rows.
 
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, rc::Retained, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSBezierPath, NSBitmapImageFileType, NSColor, NSGraphicsContext,
     NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColorSpace, CGContext, CGImage, CGImageAlphaInfo};
 use objc2_foundation::{NSDictionary, NSObjectProtocol, NSString};
 
@@ -17,7 +17,7 @@ use minisnap::editor::{Element, ElementKind, Point, Rgba};
 const MAGENTA: Rgba = [1.0, 0.0, 1.0, 1.0];
 
 struct ProbeIvars {
-    base: std::cell::RefCell<Option<CFRetained<CGImage>>>,
+    base: std::cell::RefCell<Option<Retained<CGImage>>>,
     elements: std::cell::RefCell<Vec<Element>>,
 }
 
@@ -97,7 +97,13 @@ define_class!(
                     Some(&base),
                 );
             }
-            minisnap::editor::render::draw_elements(&cg, &base, 150.0, &ivars.elements.borrow());
+            minisnap::editor::render::draw_elements(
+                &cg,
+                &base,
+                &mut minisnap::editor::render::BlurCache::default(),
+                150.0,
+                &ivars.elements.borrow(),
+            );
             CGContext::restore_g_state(Some(&cg));
         }
     }
@@ -113,7 +119,7 @@ impl ProbeView {
     );
 }
 
-fn solid_frame(w: usize, h: usize) -> CFRetained<CGImage> {
+fn solid_frame(w: usize, h: usize) -> Retained<CGImage> {
     use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextCreateImage};
     let _buf = vec![128u8; w * h * 4];
     let space = CGColorSpace::new_device_rgb().expect("rgb colorspace");
@@ -129,7 +135,9 @@ fn solid_frame(w: usize, h: usize) -> CFRetained<CGImage> {
         )
     }
     .expect("bitmap context");
-    CGBitmapContextCreateImage(Some(&ctx)).expect("image from context")
+    CGBitmapContextCreateImage(Some(&ctx))
+        .expect("image from context")
+        .into()
 }
 
 fn ink_top(bytes: &[u8], w: usize, h: usize) -> Option<f64> {
