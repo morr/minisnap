@@ -108,14 +108,24 @@ fn draw_element(ctx: &CGContext, base: &CGImage, element: &Element) {
             // Committed elements are already standard; legacy journals
             // may still carry raw drag rects.
             let rect = rect.standardize();
-            if let Some(blurred) = pixelate_region(base, rect) {
-                draw_image_upright(
-                    ctx,
-                    &blurred,
-                    super::Point::new(rect.x, rect.y),
-                    super::Size::new(rect.width, rect.height),
-                );
+            let (bw, bh) = (CGImage::width(Some(base)), CGImage::height(Some(base)));
+            let rect = clamp_rect(rect, Rect::new(0.0, 0.0, bw as f64, bh as f64));
+            if rect.is_empty() {
+                return;
             }
+            // The mosaic is one stable image of the whole frame; the region
+            // is a window onto it, so moving or resizing never re-lays the
+            // blocks.
+            let Some(mosaic) = pixelate_full(base) else { return };
+            let Some(region) = crate::output::crop(&mosaic, cg_rect(rect)) else {
+                return;
+            };
+            draw_image_upright(
+                ctx,
+                &region,
+                super::Point::new(rect.x, rect.y),
+                super::Size::new(rect.width, rect.height),
+            );
         }
     }
 }
@@ -146,19 +156,17 @@ fn draw_image_upright(
 /// Side of one pixelation block, in image pixels.
 const BLUR_BLOCK_PX: usize = 10;
 
-/// Pixelate `region` of `base`: downscale to block-sized cells, then redraw
-/// stretched back with nearest-neighbor interpolation. Recomputed from the
-/// base on every render, so moving the region reveals the original beneath.
-pub fn pixelate_region(base: &CGImage, region: Rect) -> Option<CFRetained<CGImage>> {
-    let (bw, bh) = (CGImage::width(Some(base)), CGImage::height(Some(base)));
-    let bounds = Rect::new(0.0, 0.0, bw as f64, bh as f64);
-    let region = clamp_rect(region.standardize(), bounds);
-    if region.is_empty() {
+/// Pixelate the whole frame once: downscale to block-sized cells, then
+/// redraw stretched back with nearest-neighbor interpolation. The grid is
+/// anchored to the frame's origin and the cell size is fixed, so blur
+/// regions are stable windows onto this mosaic — moving or resizing a
+/// region never re-lays the blocks. Recomputed from the base, never baked:
+/// removing a region reveals the original beneath.
+pub fn pixelate_full(base: &CGImage) -> Option<CFRetained<CGImage>> {
+    let (w, h) = (CGImage::width(Some(base)), CGImage::height(Some(base)));
+    if w == 0 || h == 0 {
         return None;
     }
-    let w = region.width.round().max(1.0) as usize;
-    let h = region.height.round().max(1.0) as usize;
-    let cropped = crate::output::crop(base, cg_rect(region))?;
 
     // Downscale: one pixel per block.
     let cells_w = (w / BLUR_BLOCK_PX).clamp(1, w);
@@ -170,7 +178,7 @@ pub fn pixelate_region(base: &CGImage, region: Rect) -> Option<CFRetained<CGImag
             CGPoint::ZERO,
             CGSize::new(cells_w as f64, cells_h as f64),
         ),
-        Some(&cropped),
+        Some(base),
     );
     let small_image = CGBitmapContextCreateImage(Some(&small))?;
 
@@ -342,7 +350,7 @@ mod tests {
     #[test]
     fn pixelate_produces_flat_blocks() {
         let base = noisy_frame(64, 64);
-        let blurred = pixelate_region(&base, Rect::new(0.0, 0.0, 64.0, 64.0)).expect("blur");
+        let blurred = pixelate_full(&base).expect("blur");
         assert_eq!(
             (CGImage::width(Some(&blurred)), CGImage::height(Some(&blurred))),
             (64, 64)

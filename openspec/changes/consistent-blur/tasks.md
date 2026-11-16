@@ -2,7 +2,7 @@
 
 ## 1. Полная мозаика (`render.rs`)
 
-- [ ] 1.1 Заменить `pixelate_region` на `pixelate_full(base)`: даунскейл всего кадра до
+- [x] 1.1 Заменить `pixelate_region` на `pixelate_full(base)`: даунскейл всего кадра до
   `w/BLUR_BLOCK_PX × h/BLUR_BLOCK_PX` клеток, апскейл назад с
   `InterpolationQuality::None`. Ветка `Blur` в `draw_element` вырезает регион из полной
   мозаики (`output::crop` по клампнутому rect) и рисует `draw_image_upright` на месте
