@@ -902,49 +902,18 @@ impl EditorView {
 
     /// Undo (⌘Z) or redo (⌘⇧Z) one journal command; a base-size change
     /// (crop/resize) refits the window. Reports whether anything changed
-    /// (the agent result rides on it).
+    /// (the agent result rides on it). The journal move lands through the
+    /// apply-and-sync entry: the in-flight text edit commits first, a
+    /// selection pointing at an element gone with the replay clears.
     fn undo_redo(&self, redo: bool) -> bool {
-        let ivars = self.ivars();
-        // An in-flight text edit commits first, then participates in undo.
-        self.commit_text_editor();
-        let size_before = self.image_size();
-        let result = ivars.shot.borrow_mut().as_mut().map(|shot| {
-            if redo {
-                shot.redo()
-            } else {
-                shot.undo()
-            }
-        });
-        let changed = match result {
-            Some(Ok(changed)) => changed,
-            Some(Err(err)) => {
+        let op = move |shot: &mut OpenShot| if redo { shot.redo() } else { shot.undo() };
+        match self.apply_and_sync(op, false) {
+            Ok(changed) => changed,
+            Err(err) => {
                 crate::log!("editor: undo/redo failed: {err}");
-                return false;
+                false
             }
-            None => return false,
-        };
-        if !changed {
-            return false;
         }
-        // A selection may now point at an element that is gone (or come
-        // back after a redo of a delete — the id survives the replay).
-        let selection = ivars.selection.get();
-        let selection_alive = selection.is_some_and(|id| {
-            ivars
-                .shot
-                .borrow()
-                .as_ref()
-                .is_some_and(|shot| shot.doc.element(id).is_some())
-        });
-        if !selection_alive {
-            ivars.selection.set(None);
-        }
-        if self.image_size() != size_before {
-            self.refit_window();
-        } else {
-            self.redraw();
-        }
-        true
     }
 
     /// Schedule a full redraw of the canvas.
@@ -1123,35 +1092,8 @@ impl EditorView {
     /// mouse paths do — commit a pending text edit first, refit after a
     /// base-size change, drop a selection that no longer exists.
     fn agent_command(&self, command: Command) -> Result<(), String> {
-        let ivars = self.ivars();
-        self.commit_text_editor();
-        let size_before = self.image_size();
-        let result = ivars
-            .shot
-            .borrow_mut()
-            .as_mut()
-            .map(|shot| shot.apply(command));
-        match result {
-            Some(Ok(())) => {}
-            Some(Err(err)) => return Err(err),
-            None => return Err("editor: no document open".into()),
-        }
-        let selection = ivars.selection.get();
-        let selection_alive = selection.is_some_and(|id| {
-            ivars
-                .shot
-                .borrow()
-                .as_ref()
-                .is_some_and(|shot| shot.doc.element(id).is_some())
-        });
-        if !selection_alive {
-            ivars.selection.set(None);
-        }
-        if self.image_size() != size_before {
-            self.refit_window();
-        } else {
-            self.redraw();
-        }
+        let made_element = matches!(command, Command::AddElement(_));
+        self.apply_and_sync(move |shot| shot.apply(command).map(|()| true), made_element)?;
         Ok(())
     }
 
