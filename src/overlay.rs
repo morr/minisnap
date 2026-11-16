@@ -635,8 +635,13 @@ impl OverlayView {
     }
 
     /// Point the flat ivars (frozen frame, display frames, scale) at the
-    /// surface `index`, shown on `screen_frame` with `scale`.
-    fn apply_target(&self, index: usize, screen_frame: CGRect, scale: f64) {
+    /// surface `index`, shown on `screen_frame`. The scale is the frame's
+    /// own pixel-per-point ratio (`capture::image_scale`): the capture
+    /// writes the display mode's pixel size, which scaled displays decouple
+    /// from points × backingScaleFactor, so the drag crop, the loupe
+    /// sampler and the outcome's density suffix all follow the image, as
+    /// the click path already does.
+    fn apply_target(&self, index: usize, screen_frame: CGRect) {
         let ivars = self.ivars();
         let surfaces = ivars.surfaces.borrow();
         let surface = &surfaces[index];
@@ -646,7 +651,9 @@ impl OverlayView {
         ivars.image_size_px.set((w_px, h_px));
         ivars.display_frame_sckit.set(surface.display_frame_sckit);
         ivars.screen_frame.set(screen_frame);
-        ivars.scale.set(scale);
+        ivars
+            .scale
+            .set(crate::capture::image_scale(&surface.image, screen_frame));
     }
 
     /// The single target presentation path, shared by show() and
@@ -659,8 +666,8 @@ impl OverlayView {
     /// sync).
     fn present_target(&self, index: usize, screen: ScreenPair) {
         let ivars = self.ivars();
-        let (screen_frame, scale) = (screen.frame, screen.scale);
-        self.apply_target(index, screen_frame, scale);
+        let screen_frame = screen.frame;
+        self.apply_target(index, screen_frame);
         ivars.target.set(index);
 
         // Reset the interaction state: idle, HUD down, no dimming. For
@@ -679,7 +686,7 @@ impl OverlayView {
         CATransaction::setDisableActions(true);
         ivars.root_layer.setFrame(CGRect::new(CGPoint::ZERO, screen_frame.size));
         let frame_layer = &ivars.frame_layer;
-        frame_layer.setContentsScale(scale);
+        frame_layer.setContentsScale(ivars.scale.get());
         frame_layer.setFrame(CGRect::new(CGPoint::ZERO, screen_frame.size));
         if let Some(image) = ivars.image.borrow().as_ref() {
             let image: &CGImage = image;
@@ -696,7 +703,7 @@ impl OverlayView {
         let (w_px, h_px) = ivars.image_size_px.get();
         let source = ivars.image.borrow();
         let frame = source.as_ref().map(|image| (&**image, w_px, h_px));
-        ivars.hud.present(scale, screen_frame.size, frame);
+        ivars.hud.present(ivars.scale.get(), screen_frame.size, frame);
         drop(source);
 
         // Veils flip with the target: the new display is uncovered, the

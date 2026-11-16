@@ -842,6 +842,16 @@ mod tests {
         assert_eq!((sampler.width, sampler.height, sampler.factor), (64, 64, 1));
     }
 
+    #[test]
+    fn sampler_rounds_a_fractional_actual_scale() {
+        // Scaled displays: the frame's actual pixels-per-point ratio (1.5
+        // here) is not the backing scale; the sampler rounds it to a whole
+        // factor and downsamples by it.
+        let image = synthetic_frame(96, 64);
+        let sampler = FrameSampler::new(96, 64, 1.5, &image).expect("sampler");
+        assert_eq!((sampler.width, sampler.height, sampler.factor), (48, 32, 2));
+    }
+
     /// A 64×64 sampler at scale 1 (64×64 logical pixels) for layout math;
     /// the pixel content is irrelevant here.
     fn layout_sampler() -> FrameSampler {

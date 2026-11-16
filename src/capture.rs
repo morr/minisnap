@@ -464,8 +464,11 @@ fn renders_as_seen(
     matched
 }
 
-/// Actual pixel-per-point scale of an image covering `frame`.
-fn image_scale(image: &CGImage, frame: CGRect) -> f64 {
+/// Actual pixel-per-point scale of an image covering `frame` — the frame's
+/// own truth, shared by the click path and the overlay: the capture writes
+/// the display mode's pixel size, which scaled displays decouple from
+/// points × backingScaleFactor.
+pub(crate) fn image_scale(image: &CGImage, frame: CGRect) -> f64 {
     if frame.size.width <= 0.0 {
         return 1.0;
     }
@@ -597,7 +600,42 @@ fn patches_match(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_core_foundation::CFRetained;
     use objc2_foundation::{NSDictionary, NSString};
+
+    /// A solid synthetic CGImage via the same bitmap pipeline the HUD
+    /// sampler tests use (no ScreenCaptureKit involved).
+    fn synthetic_image(w: usize, h: usize) -> CFRetained<CGImage> {
+        use objc2_core_graphics::CGBitmapContextCreateImage;
+        let mut buf = vec![0u8; w * h * 4];
+        let space = CGColorSpace::new_device_rgb().expect("rgb colorspace");
+        // SAFETY: buf outlives the context within this function.
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                buf.as_mut_ptr().cast(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&*space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("bitmap context");
+        CGBitmapContextCreateImage(Some(&ctx)).expect("image from context")
+    }
+
+    #[test]
+    fn image_scale_is_the_actual_pixel_ratio() {
+        // A 100x50 px image over a 50x25 pt frame: 2 px per point — this
+        // ratio (not the backing scale) is the single scale of the frame.
+        let image = synthetic_image(100, 50);
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(50.0, 25.0));
+        assert_eq!(image_scale(&image, frame), 2.0);
+        // Degenerate frame: the neutral scale, not a division by zero.
+        let degenerate = CGRect::new(CGPoint::ZERO, CGSize::ZERO);
+        assert_eq!(image_scale(&image, degenerate), 1.0);
+    }
 
     #[test]
     fn click_candidates_keep_t0_front_to_back_order() {
@@ -985,6 +1023,20 @@ pub mod geometry {
             assert_eq!(px.size.width, 602.0); // ceil(310.7 * 2) - floor(10.2 * 2) = 622 - 20
             assert_eq!(px.origin.y, 0.0); // selection spills past the top edge
             assert_eq!(px.size.height, (600.0 - 400.0) * 2.0);
+        }
+
+        #[test]
+        fn selection_covers_the_full_frame_at_a_fractional_scale() {
+            // A scaled display captured at a non-integer pixels-per-point
+            // ratio (the overlay scale is the image's own truth): the
+            // full-display selection maps onto the whole image, not onto
+            // points × a rounded backing scale.
+            let px = selection_to_pixel_rect(
+                rect(0.0, 0.0, 1000.0, 750.0),
+                CGSize::new(1000.0, 750.0),
+                1.5,
+            );
+            assert_eq!(px, rect(0.0, 0.0, 1500.0, 1125.0));
         }
 
         #[test]
