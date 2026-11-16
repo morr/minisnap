@@ -32,7 +32,7 @@ use crate::editor::drag::{
 };
 use crate::editor::text;
 use crate::editor::{
-    name_density, render, Command, Element, ElementKind, OpenShot, Point, Rect, Rgba, Size,
+    name_density, render, sync, Command, Element, ElementKind, OpenShot, Point, Rect, Rgba, Size,
 };
 use crate::editor_arrow_tuner::{arrow_tuner_panel, ARROW_PARAM_SPECS};
 use crate::agent_proto::EditorState;
@@ -964,6 +964,58 @@ impl EditorView {
         self.setNeedsDisplayInRect(self.bounds());
     }
 
+    /// The one entry a document change lands through. The open field
+    /// editor commits first — unconditionally, a no-op without one — then
+    /// the operation applies, the sync plan derives from the facts (an
+    /// element created, the base size before and after, a selection still
+    /// alive) and executes in the plan's fixed order: selection, tool,
+    /// refit-or-redraw (the redraw pushes the toolbar state). The
+    /// operation reports whether it changed the document; a no-op returns
+    /// without follow-ups. An `Err` still syncs — the document mutates in
+    /// memory even when its persist to disk fails — and the outcome
+    /// returns for the caller's own reporting (the agent's error, undo's
+    /// `false`).
+    fn apply_and_sync(
+        &self,
+        op: impl FnOnce(&mut OpenShot) -> Result<bool, String>,
+        made_element: bool,
+    ) -> Result<bool, String> {
+        let ivars = self.ivars();
+        // A command born of the text commit re-enters here one level deep
+        // and finds the field slots already taken — the recursion the
+        // protocol allows ends there.
+        self.commit_text_editor();
+        let size_before = self.image_size();
+        let outcome = match ivars.shot.borrow_mut().as_mut() {
+            Some(shot) => op(shot),
+            None => return Err("editor: no document open".into()),
+        };
+        if outcome == Ok(false) {
+            return outcome;
+        }
+        let size_after = self.image_size();
+        let selection_alive = ivars.selection.get().is_some_and(|id| {
+            ivars
+                .shot
+                .borrow()
+                .as_ref()
+                .is_some_and(|shot| shot.doc.element(id).is_some())
+        });
+        let plan = sync::sync_plan(made_element, size_before, size_after, selection_alive);
+        if plan.selection == sync::Selection::Clear {
+            ivars.selection.set(None);
+        }
+        if plan.drop_tool {
+            ivars.tool.set(None);
+        }
+        if plan.refit {
+            self.refit_window();
+        } else {
+            self.redraw();
+        }
+        outcome
+    }
+
     /// Snapshot the toolbar state from the live document and ivars through
     /// the pure reduction. A selected stroke-bearing element pins the
     /// slider — and, as ever, the width for new elements — to its own.
@@ -1618,22 +1670,25 @@ impl EditorView {
             Size::new(iw as f64, ih as f64),
             shot.doc.next_element_id(),
         );
-        // Fixing a new element (new text, callout) uses up the one-shot tool;
-        // an existing-element edit or an empty draft keeps it.
-        let created = matches!(command, Some(Command::AddElement(_)));
-        if let Some(cmd) = command {
-            if matches!(cmd, Command::DeleteElement(_)) {
-                ivars.selection.set(None);
-            }
-            if let Err(err) = shot.apply(cmd) {
-                crate::log!("editor: failed to commit the text edit: {err}");
-            }
-        }
         drop(shot_slot);
-        if created {
-            ivars.tool.set(None);
+        // The command lands through the apply-and-sync entry: an emptied
+        // element's deletion clears the selection, a created element
+        // (new text, callout) spends the one-shot tool, and the sync ends
+        // in the redraw. The entry re-commits the field editor first — a
+        // no-op, the slots are taken above.
+        match command {
+            Some(cmd) => {
+                let created = matches!(cmd, Command::AddElement(_));
+                if let Err(err) =
+                    self.apply_and_sync(move |shot| shot.apply(cmd).map(|()| true), created)
+                {
+                    crate::log!("editor: failed to commit the text edit: {err}");
+                }
+            }
+            // An unchanged edit or an empty draft: nothing to apply, the
+            // redraw repaints the canvas without the field.
+            None => self.redraw(),
         }
-        self.redraw();
     }
 
     /// Keep the field proxy in step with its draft: the frame tracks the
