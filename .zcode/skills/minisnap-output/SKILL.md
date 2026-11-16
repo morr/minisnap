@@ -22,7 +22,7 @@ description: Map of the minisnap output domain (src/output.rs, src/sound.rs, src
 - **Правка → persist → загрузка**: правка перезаписывает файл снимка на месте, поэтому загрузка (`upload_file`) всегда читает с диска актуальное состояние снимка. Запуск — кнопка Upload тулбара, ветка `CaptureKind::Upload` или агентское действие `Upload` (кнопка и агент сходятся в общем хвосте `start_upload`); `app.rs` строит бекенд на каждую загрузку (`build_backend` из `Config`), так что настройки (включение, токен, прокси) действуют без перезапуска. Исход бэкенд докладывает один раз — колбэком `UploadDone`, а не через канал задач; в `MainJob::UploadFinished` его заворачивает `app.rs::start_upload`, дальше общий тик: успех — URL заменяет снимок в буфере и пишется в строку журнала (канал для агента), ошибка — модальный алерт; кнопка Upload всё это время в состоянии «загрузка», её флаг виден агенту как `uploading` в `/state`.
 - **⌘C в редакторе** (`copy_composite` в `src/editor_window.rs`): композит без маркеров → `copy_to_pasteboard`.
 - **«Открыть последний»** (`open_latest` в `src/app.rs`): `latest_shot(&config.save_dir)` → `open_editor`; пустая папка — тихий no-op.
-- **Листание в редакторе** (`page` в `src/editor_window.rs`): `sorted_shots(&save_dir)`, позиция текущего файла, `clamp` на края.
+- **Листание в редакторе** (`page` в `src/editor_window.rs` → `ShotList::page` в `src/editor/shot_list.rs`): перечитывает `sorted_shots(&save_dir)` и шагает от кеша, `clamp` на края; чтения папки только на события редактора (показ снимка, листание) — на перерисовке папка не читается.
 - **Кроп внутри редактора**: `Command::Crop` (`src/editor/mod.rs`) и пикселизация блюра (`src/editor/render.rs`) переиспользуют `crop`.
 
 ## Инварианты и грабли
