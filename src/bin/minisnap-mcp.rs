@@ -234,17 +234,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(vec![text_content(lines.join("\n"))])
         }
         "state" => {
-            let instance = pick_instance(instance_arg(args))?;
-            let response = http_json(instance.record.port, "GET", "/state", None)?;
+            let picked = pick_instance(instance_arg(args))?;
+            let response = http_json(picked.instance.record.port, "GET", "/state", None)?;
             check_envelope_error(&response)?;
-            Ok(vec![text_content(format!(
+            Ok(vec![text_content(picked.annotate(format!(
                 "state of {}:\n{}",
-                instance.label(),
+                picked.instance.label(),
                 serde_json::to_string_pretty(&response).unwrap_or_default()
-            ))])
+            )))])
         }
         "screenshot" => {
-            let instance = pick_instance(instance_arg(args))?;
+            let picked = pick_instance(instance_arg(args))?;
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
@@ -255,7 +255,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
                 query.push_str("&path=");
                 query.push_str(&url_encode(path));
             }
-            let response = http_json(instance.record.port, "GET", &format!("/screenshot?{query}"), None)?;
+            let response = http_json(picked.instance.record.port, "GET", &format!("/screenshot?{query}"), None)?;
             check_envelope_error(&response)?;
             let screenshot = response
                 .get("screenshot")
@@ -268,10 +268,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
             let height = screenshot.get("height").and_then(Value::as_u64).unwrap_or(0);
             let bytes = std::fs::read(png_path)
                 .map_err(|e| format!("cannot read the written PNG {png_path}: {e}"))?;
-            let mut content = vec![text_content(format!(
+            let mut content = vec![text_content(picked.annotate(format!(
                 "{} — {png_path} ({width}x{height})",
-                instance.label()
-            ))];
+                picked.instance.label()
+            )))];
             content.push(json!({
                 "type": "image",
                 "data": base64_encode(&bytes),
@@ -280,29 +280,35 @@ fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(content)
         }
         "action" => {
-            let instance = pick_instance(instance_arg(args))?;
+            let picked = pick_instance(instance_arg(args))?;
             let action = args.get("action").ok_or("action: missing 'action' value")?;
             let response = http_json(
-                instance.record.port,
+                picked.instance.record.port,
                 "POST",
                 "/action",
                 Some(serde_json::to_string(action).map_err(|e| e.to_string())?.as_str()),
             )?;
-            Ok(vec![text_content(format_result(&instance, &response))])
+            Ok(vec![text_content(picked.annotate(format_result(
+                &picked.instance,
+                &response,
+            )))])
         }
         "editor" => {
-            let instance = pick_instance(instance_arg(args))?;
+            let picked = pick_instance(instance_arg(args))?;
             let op = args.get("op").ok_or("editor: missing 'op' value")?;
             let response = http_json(
-                instance.record.port,
+                picked.instance.record.port,
                 "POST",
                 "/editor",
                 Some(serde_json::to_string(op).map_err(|e| e.to_string())?.as_str()),
             )?;
-            Ok(vec![text_content(format_result(&instance, &response))])
+            Ok(vec![text_content(picked.annotate(format_result(
+                &picked.instance,
+                &response,
+            )))])
         }
         "batch" => {
-            let instance = pick_instance(instance_arg(args))?;
+            let picked = pick_instance(instance_arg(args))?;
             let steps = args
                 .get("steps")
                 .and_then(Value::as_array)
@@ -313,21 +319,21 @@ fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
                 let (key, value) = batch_step_parts(step).expect("steps validated before execution");
                 let endpoint = if key == "action" { "/action" } else { "/editor" };
                 let body = serde_json::to_string(value).map_err(|e| e.to_string())?;
-                let response = match http_json(instance.record.port, "POST", endpoint, Some(&body)) {
+                let response = match http_json(picked.instance.record.port, "POST", endpoint, Some(&body)) {
                     Ok(response) => response,
                     Err(e) => {
                         // Nothing more to collect: name the instance, the
                         // step the chain died on, and what did execute.
                         let mut message = format!(
                             "{} — batch stopped before step {} (transport error: {e})",
-                            instance.label(),
+                            picked.instance.label(),
                             index + 1
                         );
                         if !report.is_empty() {
                             message.push_str("; executed steps:\n");
                             message.push_str(&report.join("\n"));
                         }
-                        return Err(message);
+                        return Err(picked.annotate(message));
                     }
                 };
                 report.push(format!(
@@ -336,22 +342,27 @@ fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
                     describe_step_result(&response)
                 ));
             }
-            Ok(vec![text_content(format!(
+            Ok(vec![text_content(picked.annotate(format!(
                 "{} — batch of {} steps:\n{}",
-                instance.label(),
+                picked.instance.label(),
                 steps.len(),
                 report.join("\n")
-            ))])
+            )))])
         }
         "log" => {
-            let instance = pick_instance(instance_arg(args))?;
+            let picked = pick_instance(instance_arg(args))?;
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
-            let response = http_json(instance.record.port, "GET", &format!("/log?offset={offset}"), None)?;
-            Ok(vec![text_content(format!(
+            let response = http_json(
+                picked.instance.record.port,
+                "GET",
+                &format!("/log?offset={offset}"),
+                None,
+            )?;
+            Ok(vec![text_content(picked.annotate(format!(
                 "log of {}:\n{}",
-                instance.label(),
+                picked.instance.label(),
                 serde_json::to_string_pretty(&response).unwrap_or_default()
-            ))])
+            )))])
         }
         other => Err(format!("unknown tool '{other}'")),
     }
@@ -489,11 +500,37 @@ fn discover() -> Result<Vec<Instance>, String> {
     Ok(instances)
 }
 
-/// Choose the instance for a tool call: an explicit label/pid wins, a
-/// single live instance is taken as is, several fall back to the main
-/// checkout with the rest named in the answer.
-fn pick_instance(selector: Option<String>) -> Result<Instance, String> {
-    let mut instances = discover()?;
+/// A chosen instance plus what the answer owes about the rest: the note is
+/// `Some` only when the call had no explicit instance and several were
+/// live — the agent, working from answers alone, must learn that other
+/// instances exist (spec agent-control).
+struct Picked {
+    instance: Instance,
+    others_note: Option<String>,
+}
+
+impl Picked {
+    /// Append the others note to an answer text.
+    fn annotate(&self, text: String) -> String {
+        match &self.others_note {
+            Some(note) => format!("{text}\n{note}"),
+            None => text,
+        }
+    }
+}
+
+/// Choose the instance for a tool call: discovery, then the choice.
+fn pick_instance(selector: Option<String>) -> Result<Picked, String> {
+    pick_instance_from(discover()?, selector)
+}
+
+/// The choice itself, decoupled from discovery: an explicit label/pid
+/// wins, a single live instance is taken as is, several fall back to the
+/// main checkout with the others carried in the answer text.
+fn pick_instance_from(
+    mut instances: Vec<Instance>,
+    selector: Option<String>,
+) -> Result<Picked, String> {
     if instances.is_empty() {
         return Err(
             "no live minisnap instance found; launch the app first (scripts/build_app.sh release && open target/release/minisnap.app)"
@@ -508,13 +545,20 @@ fn pick_instance(selector: Option<String>) -> Result<Instance, String> {
                 instance.record.checkout == selector
                     || instance.record.pid.to_string() == selector
             })
+            .map(|instance| Picked {
+                instance,
+                others_note: None,
+            })
             .ok_or_else(|| format!("no instance matches '{selector}'; live: {}", labels.join(", ")));
     }
     if instances.len() == 1 {
-        return Ok(instances.pop().expect("len checked"));
+        return Ok(Picked {
+            instance: instances.pop().expect("len checked"),
+            others_note: None,
+        });
     }
-    // Several live: the main checkout is the default; the agent sees the
-    // rest in the answer (and can pass `instance` to reach them).
+    // Several live: the main checkout is the default; the answer names the
+    // rest (an explicit `instance` argument reaches them).
     let main = instances
         .iter()
         .position(|instance| instance.record.checkout == "main")
@@ -526,7 +570,14 @@ fn pick_instance(selector: Option<String>) -> Result<Instance, String> {
         chosen.label(),
         others.join(", ")
     );
-    Ok(chosen)
+    Ok(Picked {
+        instance: chosen,
+        others_note: Some(format!(
+            "note: several instances are live, this answered; others: {} — \
+             pass \"instance\" to target one",
+            others.join(", ")
+        )),
+    })
 }
 
 /// One short HTTP request over a fresh connection; the JSON body parsed.
@@ -695,5 +746,67 @@ mod tests {
         let steps = vec![json!({"action": "CloseEditor"}), json!({"bogus": 1})];
         let error = validate_batch_steps(&steps).unwrap_err();
         assert!(error.contains("step 2"), "bad step named: {error}");
+    }
+
+    fn instance(checkout: &str) -> Instance {
+        Instance {
+            record: InstanceRecord {
+                pid: 42,
+                port: 15790,
+                exe: "/minisnap".into(),
+                checkout: checkout.into(),
+                started_at: 0,
+            },
+        }
+    }
+
+    /// The others note rides only on defaulting answers: with it, the
+    /// answer text names the remaining instances; without it, the answer
+    /// is byte-identical.
+    #[test]
+    fn annotate_appends_the_others_note_only_when_present() {
+        let defaulted = Picked {
+            instance: instance("main"),
+            others_note: Some("note: several instances are live".into()),
+        };
+        let annotated = defaulted.annotate("state of main".into());
+        assert!(annotated.starts_with("state of main\n"), "appended: {annotated}");
+        assert!(annotated.contains("several instances are live"));
+
+        let explicit = Picked {
+            instance: instance("main"),
+            others_note: None,
+        };
+        assert_eq!(explicit.annotate("state of main".into()), "state of main");
+    }
+
+    /// Defaulting among several instances picks the main checkout and
+    /// carries a note naming the others; a single instance or an explicit
+    /// selector stays note-free.
+    #[test]
+    fn pick_instance_prefers_main_and_carries_the_others_note() {
+        // Single live instance: taken as is, no note.
+        let mut instances = vec![instance("worktree-branch")];
+        let picked = pick_instance_from(vec![instances.pop().unwrap()], None).unwrap();
+        assert_eq!(picked.instance.record.checkout, "worktree-branch");
+        assert!(picked.others_note.is_none());
+
+        // Several live, no selector: main wins, the note names the rest.
+        let picked = pick_instance_from(
+            vec![instance("worktree-branch"), instance("main")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(picked.instance.record.checkout, "main");
+        let note = picked.others_note.expect("several live: note required");
+        assert!(note.contains("worktree-branch (pid 42"), "others named: {note}");
+        assert!(note.contains("instance"), "selector hinted: {note}");
+
+        // An explicit selector answers that instance, note-free.
+        let picked =
+            pick_instance_from(vec![instance("worktree-branch"), instance("main")], Some("worktree-branch".into()))
+                .unwrap();
+        assert_eq!(picked.instance.record.checkout, "worktree-branch");
+        assert!(picked.others_note.is_none());
     }
 }
