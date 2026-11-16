@@ -32,7 +32,8 @@ use crate::editor::drag::{
 };
 use crate::editor::text;
 use crate::editor::{
-    name_density, render, sync, Command, Element, ElementKind, OpenShot, Point, Rect, Rgba, Size,
+    name_density, render, shot_list, sync, Command, Element, ElementKind, OpenShot, Point, Rect,
+    Rgba, Size,
 };
 use crate::editor_arrow_tuner::{arrow_tuner_panel, ARROW_PARAM_SPECS};
 use crate::agent_proto::EditorState;
@@ -165,8 +166,10 @@ struct EditorIvars {
     /// The frame mode's size label and OK button subviews.
     frame_label: RefCell<Option<Retained<NSTextField>>>,
     frame_ok: RefCell<Option<Retained<NSButton>>>,
-    /// The folder the shots are saved to (for the ◄/► leafing).
-    save_dir: RefCell<std::path::PathBuf>,
+    /// The save folder's leafing cache: the shots listing with the open
+    /// shot's position in it, re-read on the events (a shot shown, a
+    /// shot paged) — never on a redraw.
+    shots: RefCell<shot_list::ShotList>,
     /// The toolbar strip: owns the row, the hover pass and the chrome; the
     /// window talks to it only through its interface.
     toolbar: RefCell<Option<Retained<ToolbarView>>>,
@@ -218,7 +221,7 @@ define_class!(
                 text_size: Cell::new(DEFAULT_TEXT_SIZE_PX),
                 frame_label: RefCell::new(None),
                 frame_ok: RefCell::new(None),
-                save_dir: RefCell::new(std::path::PathBuf::new()),
+                shots: RefCell::new(shot_list::ShotList::new(std::path::PathBuf::new())),
                 toolbar: RefCell::new(None),
                 density: Cell::new(1.0),
                 frame_size: Cell::new(CGSize::ZERO),
@@ -389,11 +392,6 @@ impl EditorView {
     fn new(mtm: MainThreadMarker) -> Retained<EditorView> {
         // SAFETY: designated initializer with plain ivars.
         unsafe { Self::init_with_frame(Self::alloc(mtm), CGRect::new(CGPoint::ZERO, INITIAL_SIZE)) }
-    }
-
-    /// Remember the shots folder for leafing.
-    fn set_save_dir(&self, dir: std::path::PathBuf) {
-        *self.ivars().save_dir.borrow_mut() = dir;
     }
 
     /// The image pixel size of the open shot.
@@ -994,18 +992,11 @@ impl EditorView {
             false => None,
         };
         let shot = ivars.shot.borrow();
-        // The leafing availability rides the save-folder listing on every
-        // push: the open shot's position in it decides whether either
-        // direction has a neighbor. No shot, or a shot missing from the
-        // listing (deleted, no folder, empty folder) — both disabled.
-        let (can_page_prev, can_page_next) = shot
-            .as_ref()
-            .and_then(|shot| {
-                let shots = crate::output::sorted_shots(&ivars.save_dir.borrow());
-                let index = shots.iter().position(|path| *path == shot.shot_path)?;
-                Some((index > 0, index + 1 < shots.len()))
-            })
-            .unwrap_or((false, false));
+        // The leafing availability comes straight from the shot list's
+        // cache — no folder I/O on the redraw path. No shot, or one the
+        // cache does not know (deleted, no folder, empty folder) — both
+        // disabled.
+        let (can_page_prev, can_page_next) = ivars.shots.borrow().neighbors();
         let state = crate::editor_toolbar::toolbar_state(
             shot.as_ref().map(|shot| &shot.doc),
             shot.as_ref()
@@ -1900,6 +1891,12 @@ impl EditorView {
         // Any in-flight interaction belongs to the outgoing shot.
         self.discard_text_editor();
         self.exit_frame_edit();
+        // The shot-shown event: the leafing cache re-reads the folder
+        // around the new shot.
+        self.ivars()
+            .shots
+            .borrow_mut()
+            .refresh(Some(shot.shot_path.clone()));
         *self.ivars().shot.borrow_mut() = Some(shot);
         self.ivars().density.set(name_density(&file_name));
         self.ivars().selection.set(None);
@@ -1914,23 +1911,18 @@ impl EditorView {
     /// the edges stop the leafing. Pending text edits are committed so
     /// they land in the outgoing shot's file.
     fn page(&self, delta: isize) {
-        let ivars = self.ivars();
         self.commit_text_editor();
         self.exit_frame_edit();
-        let current = ivars.shot.borrow().as_ref().map(|shot| shot.shot_path.clone());
-        let Some(current) = current else {
-            return;
-        };
-        let shots = crate::output::sorted_shots(&ivars.save_dir.borrow());
-        let Some(index) = shots.iter().position(|path| *path == current) else {
-            return;
-        };
-        let target = (index as isize + delta).clamp(0, shots.len() as isize - 1);
-        if target == index as isize {
+        if self.ivars().shot.borrow().is_none() {
             return;
         }
+        // The leafing is itself a recalculation event: the list re-reads
+        // the folder and steps from the cached current.
+        let Some(target) = self.ivars().shots.borrow_mut().page(delta) else {
+            return;
+        };
         let sessions_root = crate::editor::session::default_root();
-        match OpenShot::open(shots[target as usize].clone(), &sessions_root) {
+        match OpenShot::open(target, &sessions_root) {
             Some(shot) => self.display_shot(shot),
             None => crate::log!("editor: cannot open the paged shot"),
         }
@@ -2115,7 +2107,7 @@ impl EditorWindow {
         on_upload: Box<dyn Fn(&std::path::Path)>,
     ) -> EditorWindow {
         let view = EditorView::new(mtm);
-        view.set_save_dir(save_dir);
+        *view.ivars().shots.borrow_mut() = shot_list::ShotList::new(save_dir);
         *view.ivars().on_upload.borrow_mut() = Some(on_upload);
         let window = unsafe {
             KeyableWindow::init_with_content_rect(
