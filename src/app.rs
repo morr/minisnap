@@ -449,22 +449,9 @@ impl AppController {
         }
 
         // Menu shortcuts come from the same config as the registrations —
-        // one source of truth.
-        let (capture_hk, edit_hk, open_hk) =
-            (config.capture_hotkey, config.capture_edit_hotkey, config.open_hotkey);
-        Self::apply_menu_hotkey(&capture_item, &capture_hk);
-        Self::apply_menu_hotkey(&capture_edit_item, &edit_hk);
-        Self::apply_menu_hotkey(&capture_upload_item, &config.capture_upload_hotkey);
-        Self::apply_menu_hotkey(&open_latest_item, &open_hk);
-
-        let mut hotkeys = HotkeyRegistry::new();
-        hotkeys.apply(
-            capture_hk,
-            edit_hk,
-            config.capture_upload_hotkey,
-            open_hk,
-        );
-        this.ivars().hotkeys.replace(hotkeys);
+        // one source of truth, applied by the same method a recorded
+        // combination uses.
+        this.apply_hotkeys(&config);
 
         // Display configuration changes cancel the overlay mode (4.7).
         // SAFETY: observer registration with a live selector on `this`.
@@ -843,6 +830,28 @@ impl AppController {
         item.setKeyEquivalentModifierMask(hotkeys::modifier_flags(hotkey.mods));
     }
 
+    /// The one place hotkeys change: re-register the global hotkey registry
+    /// from the config and refresh the four menu items' key equivalents.
+    /// Both call sites land here — `new` (the first registration) and a
+    /// recorded combination (re-registration).
+    fn apply_hotkeys(&self, config: &Config) {
+        let mut hotkeys = HotkeyRegistry::new();
+        hotkeys.apply(
+            config.capture_hotkey,
+            config.capture_edit_hotkey,
+            config.capture_upload_hotkey,
+            config.open_hotkey,
+        );
+        self.ivars().hotkeys.replace(hotkeys);
+        Self::apply_menu_hotkey(&self.ivars().capture_item, &config.capture_hotkey);
+        Self::apply_menu_hotkey(&self.ivars().capture_edit_item, &config.capture_edit_hotkey);
+        Self::apply_menu_hotkey(
+            &self.ivars().capture_upload_item,
+            &config.capture_upload_hotkey,
+        );
+        Self::apply_menu_hotkey(&self.ivars().open_latest_item, &config.open_hotkey);
+    }
+
     fn schedule_tick(&self, _mtm: MainThreadMarker) {
         let timer = unsafe {
             NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
@@ -1129,22 +1138,7 @@ impl AppController {
                         crate::log!("prefs: cannot save config: {e}");
                     }
                 }
-                self.ivars()
-                    .hotkeys
-                    .borrow_mut()
-                    .apply(
-                        config.capture_hotkey,
-                        config.capture_edit_hotkey,
-                        config.capture_upload_hotkey,
-                        config.open_hotkey,
-                    );
-                Self::apply_menu_hotkey(&self.ivars().capture_item, &config.capture_hotkey);
-                Self::apply_menu_hotkey(&self.ivars().capture_edit_item, &config.capture_edit_hotkey);
-                Self::apply_menu_hotkey(
-                    &self.ivars().capture_upload_item,
-                    &config.capture_upload_hotkey,
-                );
-                Self::apply_menu_hotkey(&self.ivars().open_latest_item, &config.open_hotkey);
+                self.apply_hotkeys(&config);
                 crate::log!(
                     "prefs: hotkeys applied: capture={} open={}",
                     config.capture_hotkey, config.open_hotkey
