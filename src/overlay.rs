@@ -13,13 +13,16 @@ use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSColor, NSEvent, NSScreen, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSNotification, NSString};
 use objc2_quartz_core::{CALayer, CATransaction};
 
 use crate::capture::{T0Capture, T0Surface, T0Window};
 use crate::overlay_hud::{Hud, DIM_ALPHA};
+use crate::overlay_session::{
+    DownEffect, Outcome as SessionOutcome, Resolution, SelectionSession, TargetInfo, UpEffect,
+};
 
 use presentation::{ScreenPair, SurfaceMap};
 
@@ -41,14 +44,6 @@ pub enum OverlayOutcome {
         scale: f64,
     },
     /// The mode was cancelled (Esc / other-display click / screen change).
-    Cancelled,
-}
-
-/// What finish() was asked to do; the frozen frame attaches to the public
-/// outcome inside.
-#[derive(Debug, Clone, Copy)]
-enum FinishRequest {
-    Selected { pixel_rect: CGRect },
     Cancelled,
 }
 
@@ -84,18 +79,6 @@ impl OverlayWindow {
         ) -> Retained<Self>;
     );
 }
-
-/// Interaction state inside the overlay mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OverlayState {
-    /// Moving the cursor, no button held.
-    Idle,
-    /// Left button held: selection rectangle is being drawn.
-    Drag,
-}
-
-/// Movement tolerance (in points) within which down+up counts as a click.
-const CLICK_TOLERANCE_PT: f64 = 3.0;
 
 /// Target presentation plumbing: the per-session surface↔screen pairing
 /// (`SurfaceMap`) and its queries. Pure — no AppKit calls — so it
@@ -327,37 +310,33 @@ mod presentation {
 struct OverlayIvars {
     window: RefCell<Option<Retained<OverlayWindow>>>,
     veils: RefCell<Vec<Retained<NSWindow>>>,
-    active: Cell<bool>,
-    finishing: Cell<bool>,
+    /// The selection session machine (phases, guards, outcomes — see
+    /// `overlay_session`); this view is its thin AppKit adapter.
+    session: RefCell<SelectionSession>,
     on_done: RefCell<Option<Box<dyn FnOnce(OverlayOutcome)>>>,
     /// Frozen frame per display at T0; switching the capture target walks
     /// this list.
     surfaces: RefCell<Vec<T0Surface>>,
-    /// Index into `surfaces` of the current capture target.
-    target: Cell<usize>,
     /// Surface↔screen pairing for the session, built once at show().
     surface_map: RefCell<SurfaceMap>,
     image: RefCell<Option<Retained<CGImage>>>,
     /// Full-image pixel size.
     image_size_px: Cell<(usize, usize)>,
-    /// Captured display frame in ScreenCaptureKit global points.
+    /// Captured display frame in ScreenCaptureKit global points; the
+    /// click resolver spawn reads it alongside the resolved point.
     display_frame_sckit: Cell<CGRect>,
     /// Visible regular windows at capture time (T0), front-to-back, for
     /// click-to-window hit-testing.
     windows: RefCell<Vec<T0Window>>,
     /// Pending click resolution: the background thread's channel answering
     /// with the resolved pixel rect. Polled from the app tick on the main
-    /// thread (SCK calls must leave the blocked main thread alone).
+    /// thread (SCK calls must leave the blocked main thread alone); the
+    /// machine tracks the wait itself (`resolving`).
     resolving: RefCell<Option<std::sync::mpsc::Receiver<CGRect>>>,
     /// Overlay window frame = captured screen frame (AppKit points).
     screen_frame: Cell<CGRect>,
     scale: Cell<f64>,
     frame_layer: Retained<CALayer>,
-    state: Cell<OverlayState>,
-    /// Selection start point and current cursor, display-local (AppKit,
-    /// bottom-left origin, points).
-    drag_start: Cell<CGPoint>,
-    mouse: Cell<CGPoint>,
     /// Layer tree root; attached to the view's layer on the first show.
     root_layer: Retained<CALayer>,
     layers_attached: Cell<bool>,
@@ -383,11 +362,9 @@ define_class!(
             let this = this.set_ivars(OverlayIvars {
                 window: RefCell::new(None),
                 veils: RefCell::new(Vec::new()),
-                active: Cell::new(false),
-                finishing: Cell::new(false),
+                session: RefCell::new(SelectionSession::new()),
                 on_done: RefCell::new(None),
                 surfaces: RefCell::new(Vec::new()),
-                target: Cell::new(0),
                 surface_map: RefCell::new(SurfaceMap::default()),
                 image: RefCell::new(None),
                 image_size_px: Cell::new((0, 0)),
@@ -397,9 +374,6 @@ define_class!(
                 scale: Cell::new(1.0),
                 resolving: RefCell::new(None),
                 frame_layer: CALayer::new(),
-                state: Cell::new(OverlayState::Idle),
-                drag_start: Cell::new(CGPoint::ZERO),
-                mouse: Cell::new(CGPoint::ZERO),
                 root_layer: CALayer::new(),
                 layers_attached: Cell::new(false),
                 hud: Hud::new(),
@@ -416,7 +390,10 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn __key_down(&self, event: &NSEvent) {
             if event.keyCode() == 53 {
-                self.finish(FinishRequest::Cancelled);
+                let outcome = self.ivars().session.borrow_mut().cancel();
+                if let Some(outcome) = outcome {
+                    self.finish(outcome);
+                }
             }
         }
 
@@ -444,9 +421,12 @@ define_class!(
         fn __screen_did_change(&self, _notification: &NSNotification) {
             // Display configuration changed while frozen: the T0 frame no
             // longer matches the screens, so the mode is invalid.
-            if self.ivars().active.get() {
+            if self.ivars().session.borrow().is_active() {
                 crate::log!("overlay: display configuration changed, cancelling");
-                self.finish(FinishRequest::Cancelled);
+                let outcome = self.ivars().session.borrow_mut().cancel();
+                if let Some(outcome) = outcome {
+                    self.finish(outcome);
+                }
             }
         }
     }
@@ -562,8 +542,12 @@ impl OverlayView {
         let veil_view = VeilView::new(mtm);
         // Cancel the whole mode when the veil is clicked.
         let target = view.retain();
-        *veil_view.ivars().on_click.borrow_mut() =
-            Some(Box::new(move || target.finish(FinishRequest::Cancelled)));
+        *veil_view.ivars().on_click.borrow_mut() = Some(Box::new(move || {
+            let outcome = target.ivars().session.borrow_mut().cancel();
+            if let Some(outcome) = outcome {
+                target.finish(outcome);
+            }
+        }));
         window.setContentView(Some(&veil_view));
         // Upcast to the base window class for the veil list.
         Retained::from(&window)
@@ -600,27 +584,33 @@ impl OverlayView {
     /// window, so mouseMoved keeps arriving even over a veiled screen, and
     /// the global position comes from `NSEvent::mouseLocation`); on the
     /// current display — guides + loupe in idle mode. During a drag the
-    /// method exits early: no switching mid-selection, the rectangle is
-    /// clamped to the display edge.
+    /// method exits early (the machine refuses the scan outside the idle
+    /// phase): no switching mid-selection, the rectangle is clamped to
+    /// the display edge.
     fn handle_mouse_moved(&self, event: &NSEvent) {
         let ivars = self.ivars();
-        if !ivars.active.get() || ivars.state.get() != OverlayState::Idle {
+        if !ivars.session.borrow().pointer_scan_ready() {
             return;
         }
         let mouse = NSEvent::mouseLocation();
         let switch_to = {
-            let map = ivars.surface_map.borrow();
-            map.switch_candidate(mouse, ivars.target.get())
+            let session = ivars.session.borrow();
+            ivars
+                .surface_map
+                .borrow()
+                .switch_candidate(mouse, session.target())
         };
         if let Some(index) = switch_to {
             self.switch_to_surface(index);
             return;
         }
-        let point = crate::capture::geometry::clamp_point(
-            self.local_point(event),
-            CGRect::new(CGPoint::ZERO, ivars.screen_frame.get().size),
-        );
-        ivars.mouse.set(point);
+        let point = {
+            let mut session = ivars.session.borrow_mut();
+            session.cursor_moved(self.local_point(event))
+        };
+        let Some(point) = point else {
+            return;
+        };
         // Loupe latency diagnostics: the per-move HUD cost, visible only
         // under MINISNAP_CLICK_TRACE.
         let t0 = if crate::capture::click_trace() {
@@ -635,13 +625,14 @@ impl OverlayView {
     }
 
     /// Point the flat ivars (frozen frame, display frames, scale) at the
-    /// surface `index`, shown on `screen_frame`. The scale is the frame's
-    /// own pixel-per-point ratio (`capture::image_scale`): the capture
+    /// surface `index`, shown on `screen_frame`, and return the target's
+    /// data for the session machine. The scale is the frame's own
+    /// pixel-per-point ratio (`capture::image_scale`): the capture
     /// writes the display mode's pixel size, which scaled displays decouple
     /// from points × backingScaleFactor, so the drag crop, the loupe
     /// sampler and the outcome's density suffix all follow the image, as
     /// the click path already does.
-    fn apply_target(&self, index: usize, screen_frame: CGRect) {
+    fn apply_target(&self, index: usize, screen_frame: CGRect) -> TargetInfo {
         let ivars = self.ivars();
         let surfaces = ivars.surfaces.borrow();
         let surface = &surfaces[index];
@@ -651,9 +642,14 @@ impl OverlayView {
         ivars.image_size_px.set((w_px, h_px));
         ivars.display_frame_sckit.set(surface.display_frame_sckit);
         ivars.screen_frame.set(screen_frame);
-        ivars
-            .scale
-            .set(crate::capture::image_scale(&surface.image, screen_frame));
+        let scale = crate::capture::image_scale(&surface.image, screen_frame);
+        ivars.scale.set(scale);
+        TargetInfo {
+            display_size_pt: screen_frame.size,
+            display_frame_sckit: surface.display_frame_sckit,
+            scale,
+            image_size_px: (w_px, h_px),
+        }
     }
 
     /// The single target presentation path, shared by show() and
@@ -667,14 +663,16 @@ impl OverlayView {
     fn present_target(&self, index: usize, screen: ScreenPair) {
         let ivars = self.ivars();
         let screen_frame = screen.frame;
-        self.apply_target(index, screen_frame);
-        ivars.target.set(index);
+        let info = self.apply_target(index, screen_frame);
+        // The machine resets to the idle phase and adopts the target's
+        // data; an in-flight click resolution rides over, its answer
+        // finishing the mode with the rect it resolved.
+        ivars.session.borrow_mut().retarget(index, info);
 
-        // Reset the interaction state: idle, HUD down, no dimming. For
+        // Reset the chrome to the idle look: HUD down, no dimming. For
         // switch this restores the bare frame; for show it clears whatever
         // the previous session left behind (a drag interrupted by Esc
-        // leaves the state machine in Drag and the dim strips on screen).
-        ivars.state.set(OverlayState::Idle);
+        // leaves the dim strips on screen).
         ivars.hud.dim(None);
         ivars.hud.hide();
 
@@ -734,7 +732,6 @@ impl OverlayView {
                 local,
                 CGRect::new(CGPoint::ZERO, screen_frame.size),
             );
-            ivars.mouse.set(point);
             ivars.hud.update(point, None);
         }
     }
@@ -745,7 +742,7 @@ impl OverlayView {
     fn show(&self, t0: T0Capture, on_done: Box<dyn FnOnce(OverlayOutcome)>) {
         let ivars = self.ivars();
         let mtm = MainThreadMarker::new().expect("overlay on main thread");
-        if ivars.active.get() {
+        if ivars.session.borrow().is_active() {
             crate::log!("overlay: capture request ignored, mode already active");
             return;
         }
@@ -764,11 +761,11 @@ impl OverlayView {
         *ivars.surface_map.borrow_mut() = map;
         *ivars.windows.borrow_mut() = t0.windows;
         *ivars.on_done.borrow_mut() = Some(on_done);
-        ivars.finishing.set(false);
         // A stale receiver from a cancelled session must not eat the new
-        // session's clicks (the mouse guards) or deliver its late answer.
+        // session's clicks (the mouse guards) or deliver its late answer;
+        // the machine drops its own wait flag in `begin`.
         *ivars.resolving.borrow_mut() = None;
-        ivars.active.set(true);
+        ivars.session.borrow_mut().begin();
 
         // Attach the layer tree to the view once.
         if !ivars.layers_attached.get() {
@@ -846,15 +843,12 @@ impl OverlayView {
     /// Switch the capture target to the surface `index`: the shared
     /// presentation path does the work (idle reset, frame swap, sampler,
     /// veils, window move, border restart). Refuses a surface without a
-    /// live screen behind it and re-entrant calls (mode not active or
-    /// finishing, the current target). Returns whether the switch
+    /// live screen behind it and re-entrant calls (mode not active, the
+    /// current target — the machine's guard). Returns whether the switch
     /// happened.
     fn switch_to_surface(&self, index: usize) -> bool {
         let ivars = self.ivars();
-        if !ivars.active.get() || ivars.finishing.get() {
-            return false;
-        }
-        if index == ivars.target.get() {
+        if !ivars.session.borrow().switch_allowed(index) {
             return false;
         }
         let Some(screen) = ivars.surface_map.borrow().screen_of(index) else {
@@ -886,21 +880,18 @@ impl OverlayView {
         if crate::capture::click_trace() {
             crate::log!(
                 "mouse-down: active={}, resolving={}",
-                ivars.active.get(),
+                ivars.session.borrow().is_active(),
                 ivars.resolving.borrow().is_some()
             );
         }
-        if !ivars.active.get() {
-            return;
-        }
-        // A click resolution is in flight; the overlay is about to close.
-        if ivars.resolving.borrow().is_some() {
-            return;
-        }
         let point = self.local_point(event);
-        ivars.drag_start.set(point);
-        ivars.mouse.set(point);
-        ivars.state.set(OverlayState::Drag);
+        let effect = {
+            let mut session = ivars.session.borrow_mut();
+            session.cursor_down(point)
+        };
+        if effect != DownEffect::StartDrag {
+            return;
+        }
         // Drag: the border holds full red, no pulse.
         ivars.hud.stop_border_pulse();
         // Zero-size hole: full dimming until the drag opens a rectangle.
@@ -910,136 +901,99 @@ impl OverlayView {
 
     fn handle_mouse_dragged(&self, event: &NSEvent) {
         let ivars = self.ivars();
-        if ivars.state.get() != OverlayState::Drag {
-            return;
-        }
         // Cursor leaving the display clamps the rectangle to its bounds; the
         // drag loop keeps receiving events, so the rect follows the cursor.
-        let point = crate::capture::geometry::clamp_point(
-            self.local_point(event),
-            CGRect::new(CGPoint::ZERO, ivars.screen_frame.get().size),
-        );
-        ivars.mouse.set(point);
-        let start = ivars.drag_start.get();
-        let rect = CGRect::new(
-            CGPoint::new(start.x.min(point.x), start.y.min(point.y)),
-            objc2_core_foundation::CGSize::new((point.x - start.x).abs(), (point.y - start.y).abs()),
-        );
-        ivars.hud.dim(Some(rect));
-        let pixel_rect = crate::capture::geometry::selection_to_pixel_rect(
-            rect,
-            ivars.screen_frame.get().size,
-            ivars.scale.get(),
-        );
-        // The HUD speaks logical pixels, like the loupe.
-        let factor = ivars.scale.get().round().max(1.0);
-        ivars.hud.update(
-            point,
-            Some((pixel_rect.size.width / factor, pixel_rect.size.height / factor)),
-        );
+        let preview = {
+            let mut session = ivars.session.borrow_mut();
+            session.cursor_dragged(self.local_point(event))
+        };
+        let Some(preview) = preview else {
+            return;
+        };
+        ivars.hud.dim(Some(preview.rect));
+        ivars.hud.update(preview.point, Some(preview.readout));
     }
 
     /// Picks up a resolved click rect from the background resolver (if any)
     /// and finishes the mode with it. Called from the app tick on the main
-    /// thread; until the answer arrives the overlay stays on screen.
+    /// thread; until the answer arrives the overlay stays on screen. The
+    /// channel is the view's; the verdict is the machine's.
     fn poll_resolved_click(&self) {
-        let Some(rx) = self.ivars().resolving.borrow_mut().take() else {
+        let ivars = self.ivars();
+        let Some(rx) = ivars.resolving.borrow_mut().take() else {
             return;
         };
         match rx.try_recv() {
-            Ok(rect) => self.finish(FinishRequest::Selected { pixel_rect: rect }),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.ivars().resolving.replace(Some(rx));
+            Ok(rect) => {
+                let outcome = ivars
+                    .session
+                    .borrow_mut()
+                    .resolution_poll(Resolution::Arrived(rect));
+                if let Some(outcome) = outcome {
+                    self.finish(outcome);
+                }
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // Still waiting: the machine keeps swallowing down/up.
+                *ivars.resolving.borrow_mut() = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // A dead resolver drops the wait without an outcome.
+                ivars.session.borrow_mut().resolution_poll(Resolution::ChannelClosed);
+            }
         }
     }
 
     fn handle_mouse_up(&self, event: &NSEvent) {
         let ivars = self.ivars();
-        // A click resolution is in flight; the next tick finishes the mode.
-        if ivars.resolving.borrow().is_some() {
-            return;
-        }
-        if ivars.state.get() != OverlayState::Drag {
-            return;
-        }
         let up = self.local_point(event);
-        ivars.mouse.set(up);
-        ivars.state.set(OverlayState::Idle);
-        ivars.hud.dim(None);
-
-        let start = ivars.drag_start.get();
-        let moved = (up.x - start.x).abs() > CLICK_TOLERANCE_PT
-            || (up.y - start.y).abs() > CLICK_TOLERANCE_PT;
-        if !moved {
-            // Click: capture the topmost T0 window under the cursor; a miss
-            // (empty desktop area) takes the whole display. Window frames
-            // are SCKit-global top-left points; the click converts from
-            // display-local AppKit through the pixel mapping's Y flip at
-            // scale 1 (points, not pixels), plus the display's SCKit origin.
-            let screen_h = ivars.screen_frame.get().size.height;
-            let sckit = ivars.display_frame_sckit.get();
-            let local = crate::capture::geometry::display_point_to_pixel(up, screen_h, 1.0);
-            let point_sckit = CGPoint::new(sckit.origin.x + local.x, sckit.origin.y + local.y);
-            let t0_windows = ivars.windows.borrow().clone();
-            crate::log!(
-                "click: sckit point ({:.0},{:.0}), {} T0 windows",
-                point_sckit.x,
-                point_sckit.y,
-                t0_windows.len()
-            );
-            // The list is only candidates: freshness and stacking order are
-            // verified by rendering (see resolve_click_target). The whole
-            // resolution runs off the main thread — it fetches SCK content
-            // and renders windows, and SCK completions do not reach a main
-            // thread blocked on the answer. The result lands via
-            // poll_resolved_click on the app tick.
-            match ivars.image.borrow().as_ref() {
-                Some(frozen) => {
-                    let frozen = frozen.clone();
-                    let sckit = ivars.display_frame_sckit.get();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    ivars.resolving.replace(Some(rx));
-                    std::thread::spawn(move || {
-                        let rect = crate::capture::resolve_click_target(
-                            &t0_windows,
-                            point_sckit,
-                            sckit,
-                            &frozen,
-                        );
-                        let _ = tx.send(rect);
-                    });
-                    return;
-                }
-                None => {
-                    let (w_px, h_px) = ivars.image_size_px.get();
-                    let rect = CGRect::new(
-                        CGPoint::ZERO,
-                        objc2_core_foundation::CGSize::new(w_px as f64, h_px as f64),
-                    );
-                    self.finish(FinishRequest::Selected { pixel_rect: rect });
-                }
+        let effect = {
+            let mut session = ivars.session.borrow_mut();
+            session.cursor_up(up)
+        };
+        match effect {
+            UpEffect::Ignored => {}
+            UpEffect::Finish(outcome) => {
+                ivars.hud.dim(None);
+                self.finish(outcome);
             }
-            return;
+            UpEffect::ResolveClick { point_sckit } => {
+                ivars.hud.dim(None);
+                self.start_click_resolution(point_sckit);
+            }
         }
+    }
 
-        // Drag: normalize the selection and crop in pixel space.
-        let screen_frame = ivars.screen_frame.get();
-        let scale = ivars.scale.get();
-        let rect = crate::capture::geometry::intersect(
-            CGRect::new(
-                CGPoint::new(start.x.min(up.x), start.y.min(up.y)),
-                objc2_core_foundation::CGSize::new((up.x - start.x).abs(), (up.y - start.y).abs()),
-            ),
-            CGRect::new(CGPoint::ZERO, screen_frame.size),
+    /// The click resolution: capture the topmost T0 window under the
+    /// cursor; a miss (empty desktop area) takes the whole display. The
+    /// list is only candidates: freshness and stacking order are verified
+    /// by rendering (see `resolve_click_target`). The whole resolution
+    /// runs off the main thread — it fetches SCK content and renders
+    /// windows, and SCK completions do not reach a main thread blocked on
+    /// the answer. The result lands via `poll_resolved_click` on the app
+    /// tick.
+    fn start_click_resolution(&self, point_sckit: CGPoint) {
+        let ivars = self.ivars();
+        crate::log!(
+            "click: sckit point ({:.0},{:.0}), {} T0 windows",
+            point_sckit.x,
+            point_sckit.y,
+            ivars.windows.borrow().len()
         );
-        let pixel_rect = crate::capture::geometry::selection_to_pixel_rect(
-            rect,
-            screen_frame.size,
-            scale,
-        );
-        self.finish(FinishRequest::Selected { pixel_rect });
+        let Some(frozen) = ivars.image.borrow().clone() else {
+            // Unreachable: the machine finishes a no-frame click itself.
+            return;
+        };
+        let sckit = ivars.display_frame_sckit.get();
+        let t0_windows = ivars.windows.borrow().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        *ivars.resolving.borrow_mut() = Some(rx);
+        ivars.session.borrow_mut().resolution_started();
+        std::thread::spawn(move || {
+            let rect =
+                crate::capture::resolve_click_target(&t0_windows, point_sckit, sckit, &frozen);
+            let _ = tx.send(rect);
+        });
     }
 
     /// Agent: finish as a selection of the rect in captured-frame pixels
@@ -1047,34 +1001,19 @@ impl OverlayView {
     /// error rather than a silent no-op.
     fn agent_select(&self, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
         let ivars = self.ivars();
-        if !ivars.active.get() || ivars.finishing.get() {
-            return Err("overlay: the capture mode is not active".into());
+        let outcome = ivars.session.borrow_mut().agent_select(x, y, w, h)?;
+        if let Some(outcome) = outcome {
+            self.finish(outcome);
         }
-        let (image_w, image_h) = ivars.image_size_px.get();
-        let rect = crate::capture::geometry::intersect(
-            CGRect::new(CGPoint::new(x, y), CGSize::new(w, h)),
-            CGRect::new(
-                CGPoint::ZERO,
-                CGSize::new(image_w as f64, image_h as f64),
-            ),
-        );
-        if rect == CGRect::ZERO {
-            return Err(format!(
-                "overlay: empty selection rect ({x},{y},{w},{h}) in a {image_w}x{image_h} frame"
-            ));
-        }
-        self.finish(FinishRequest::Selected { pixel_rect: rect });
         Ok(())
     }
 
-    /// Complete the mode: hide everything and hand the outcome to the owner.
-    fn finish(&self, request: FinishRequest) {
+    /// Complete the mode: hide everything and hand the outcome to the
+    /// owner. The machine has already decided the outcome (and downgraded
+    /// a selection without a frame); this is the teardown and the delivery,
+    /// reached only with a `Some` from a machine event.
+    fn finish(&self, outcome: SessionOutcome) {
         let ivars = self.ivars();
-        if !ivars.active.get() || ivars.finishing.get() {
-            return;
-        }
-        ivars.finishing.set(true);
-        ivars.active.set(false);
         // The mode is over; a click still resolving is cancelled with it —
         // drop the receiver so its late answer cannot finish anything.
         *ivars.resolving.borrow_mut() = None;
@@ -1091,19 +1030,19 @@ impl OverlayView {
         let scale = ivars.scale.get();
         // The selection carries the frame to the output stage; a missing
         // image (should never happen) downgrades to a cancelled mode.
-        let outcome = match request {
-            FinishRequest::Selected { pixel_rect } => match image {
-                Some(image) => OverlayOutcome::Selected {
+        let outcome = match (outcome, image) {
+            (SessionOutcome::Selected { pixel_rect }, Some(image)) => {
+                OverlayOutcome::Selected {
                     pixel_rect,
                     image,
                     scale,
-                },
-                None => {
-                    crate::log!("overlay: selection finished without a frame, dropping");
-                    OverlayOutcome::Cancelled
                 }
-            },
-            FinishRequest::Cancelled => OverlayOutcome::Cancelled,
+            }
+            (SessionOutcome::Selected { .. }, None) => {
+                crate::log!("overlay: selection finished without a frame, dropping");
+                OverlayOutcome::Cancelled
+            }
+            (SessionOutcome::Cancelled, _) => OverlayOutcome::Cancelled,
         };
         ivars.hud.drop_sampler();
         ivars.hud.hide();
@@ -1160,7 +1099,7 @@ impl Overlay {
     }
 
     pub fn is_active(&self) -> bool {
-        self.view.ivars().active.get()
+        self.view.ivars().session.borrow().is_active()
     }
 
     /// Enter the frozen-frame mode on the display under the cursor.
@@ -1171,7 +1110,10 @@ impl Overlay {
 
     /// Cancel the active mode without a result (e.g. display config change).
     pub fn cancel(&self) {
-        self.view.finish(FinishRequest::Cancelled);
+        let outcome = self.view.ivars().session.borrow_mut().cancel();
+        if let Some(outcome) = outcome {
+            self.view.finish(outcome);
+        }
     }
 
     /// Agent: finish the active mode as a selection of the given rect in
@@ -1184,11 +1126,12 @@ impl Overlay {
 
     /// Agent: cancel the active mode; `false` when nothing was active.
     pub fn agent_cancel(&self) -> bool {
-        if !self.is_active() {
-            return false;
+        let outcome = self.view.ivars().session.borrow_mut().cancel();
+        if let Some(outcome) = outcome {
+            self.view.finish(outcome);
+            return true;
         }
-        self.view.finish(FinishRequest::Cancelled);
-        true
+        false
     }
 
     /// Delivers a resolved click result from the background resolver, if

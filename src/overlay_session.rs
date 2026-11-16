@@ -12,7 +12,6 @@
 //!
 //! All geometry runs through `capture::geometry`; the machine speaks
 //! display-local points and target-frame pixels, never AppKit types.
-#![allow(dead_code)]
 
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
@@ -97,14 +96,13 @@ pub(crate) enum UpEffect {
     ResolveClick { point_sckit: CGPoint },
 }
 
-/// One poll result of the resolver channel, as the view read it from its
-/// `Receiver`.
+/// The end of a poll of the resolver channel, as the view read it from
+/// its `Receiver`. A poll that found the channel still empty needs no
+/// machine event: the view puts the receiver back and the wait continues.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Resolution {
     /// The resolver answered with a pixel rect.
     Arrived(CGRect),
-    /// The answer has not arrived yet; the mode stays on screen.
-    Pending,
     /// The channel is closed (the resolver died): the wait is over,
     /// nothing is selected.
     ChannelClosed,
@@ -305,12 +303,11 @@ impl SelectionSession {
     }
 
     /// Feed one poll of the resolver channel: `Arrived` finishes the mode
-    /// with the rect, `Pending` keeps waiting, `ChannelClosed` drops the
-    /// wait without an outcome. `Some` — the mode finished, the view
-    /// tears down and delivers the outcome.
+    /// with the rect, `ChannelClosed` drops the wait without an outcome.
+    /// `Some` — the mode finished, the view tears down and delivers the
+    /// outcome.
     pub(crate) fn resolution_poll(&mut self, resolution: Resolution) -> Option<Outcome> {
         match resolution {
-            Resolution::Pending => None,
             Resolution::Arrived(pixel_rect) => {
                 self.resolving = false;
                 self.finish(FinishRequest::Selected { pixel_rect })
@@ -600,20 +597,6 @@ mod tests {
             })
         );
         assert!(!s.is_active());
-    }
-
-    #[test]
-    fn resolution_pending_keeps_the_mode_and_the_swallow() {
-        let mut s = SelectionSession::new();
-        s.begin();
-        s.retarget(0, info_a());
-        s.cursor_down(pt(500.0, 500.0));
-        assert!(matches!(s.cursor_up(pt(500.0, 500.0)), UpEffect::ResolveClick { .. }));
-        s.resolution_started();
-        assert_eq!(s.resolution_poll(Resolution::Pending), None);
-        assert!(s.is_active());
-        assert_eq!(s.cursor_down(pt(10.0, 10.0)), DownEffect::Ignored);
-        assert_eq!(s.cursor_up(pt(10.0, 10.0)), UpEffect::Ignored);
     }
 
     #[test]

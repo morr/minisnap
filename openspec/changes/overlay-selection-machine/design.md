@@ -85,7 +85,7 @@ struct TargetInfo {
 | `cursor_dragged(raw)` | `Option<DragPreview>` — `{ dim_rect, readout_px_logical, point }` |
 | `cursor_up(raw)` | `UpEffect { Ignored, Finish(Outcome), ResolveClick { point_sckit } }` |
 | `resolution_started()` | `()` — `resolving = true` (вью заспавнила поток) |
-| `resolution_poll(r)` | `Option<Outcome>` — `r ∈ {Arrived(CGRect), Pending, ChannelClosed}` |
+| `resolution_poll(r)` | `Option<Outcome>` — `r ∈ {Arrived(CGRect), ChannelClosed}` (пустой poll — не событие машины: вью возвращает receiver в гнездо) |
 | `cancel()` | `Option<Outcome>` — Esc / вуаль / смена конфигурации |
 | `agent_select(rect)` | `Result<Option<Outcome>, String>` |
 

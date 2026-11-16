@@ -11,7 +11,7 @@
 
 ## 3. Переподключение overlay.rs
 
-- [ ] 3.1 `OverlayView` держит `SelectionSession` в ivars; `show`/`present_target`/`switch_to_surface` кормят машину (`begin`/`retarget`/`switch_allowed`); `handle_mouse_moved/down/dragged/up`, `poll_resolved_click`, `agent_select`, `finish` становятся тонкими адаптерами (распаковка NSEvent, `SurfaceMap`, спавн потока и `Receiver`, телепортация эффектов в HUD/слои, логи); хак `display_point_to_pixel(…, 1.0)` + оффсет удаляется — точку SCKit считает машина. `SurfaceMap`, `present_target`, HUD и внешний контракт `Overlay` не меняются. Проверка: `cargo test` и `cargo build` зелёные без новых предупреждений; в `overlay.rs` не осталось ручных формул перевода координат (`grep` по арифметике вокруг `geometry::` пуст вне `presentation`).
+- [x] 3.1 `OverlayView` держит `SelectionSession` в ivars; `show`/`present_target`/`switch_to_surface` кормят машину (`begin`/`retarget`/`switch_allowed`); `handle_mouse_moved/down/dragged/up`, `poll_resolved_click`, `agent_select`, `finish` становятся тонкими адаптерами (распаковка NSEvent, `SurfaceMap`, спавн потока и `Receiver`, телепортация эффектов в HUD/слои, логи); хак `display_point_to_pixel(…, 1.0)` + оффсет удаляется — точку SCKit считает машина. `SurfaceMap`, `present_target`, HUD и внешний контракт `Overlay` не меняются. Проверка: `cargo test` и `cargo build` зелёные без новых предупреждений; в `overlay.rs` не осталось ручных формул перевода координат (`grep` по арифметике вокруг `geometry::` пуст вне `presentation`).
 
 ## 4. Документация
 
