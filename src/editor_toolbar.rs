@@ -263,9 +263,10 @@ define_class!(
     /// The custom-drawn stroke-width slider: a thin track, an accent fill
     /// and a white round knob. The contract mirrors the `NSSlider` it
     /// replaced — `doubleValue` is what the toolbar's width handler reads
-    /// and `setDoubleValue:` is what syncs the knob with the selection —
-    /// but it draws itself and reports every drag step (the width edits
-    /// collapse into one undo step anyway).
+    /// and `setDoubleValue:` syncs the knob with the selection silently,
+    /// the way NSSlider's own does — but it draws itself and reports
+    /// every drag step (the width edits collapse into one undo step
+    /// anyway).
     ///
     /// The superclass is `NSControl`, not `NSView`: the slider lives in the
     /// window's titlebar strip (`FullSizeContentView`), and macOS 26
@@ -315,7 +316,12 @@ define_class!(
         #[unsafe(method(setDoubleValue:))]
         fn __set_double_value(&self, value: f64) {
             let (min, max) = self.ivars().range.get();
-            self.set_value(value.clamp(min, max));
+            // Programmatic sync stays silent, like NSSlider's own
+            // `setDoubleValue:`: the knob moves, the action waits for the
+            // user's hand. A state push that lands here (the slider rides
+            // the selection's width) must never re-enter the width
+            // handler — it would journal a phantom SetWidth step.
+            self.store_value(value.clamp(min, max));
         }
 
         #[unsafe(method(setTarget:))]
@@ -416,16 +422,17 @@ impl WidthSliderView {
         SLIDER_KNOB_RADIUS + (width - 2.0 * SLIDER_KNOB_RADIUS) * frac
     }
 
-    /// Store the value, redraw, and report the change through the
-    /// target/action pair.
-    fn set_value(&self, value: f64) {
+    /// Store the value, redrawing when it moved, and tell whether it did.
+    /// Fires nothing: the action is the user drag's job (`drag_to`),
+    /// never a programmatic set's.
+    fn store_value(&self, value: f64) -> bool {
         let old = self.ivars().value.get();
         self.ivars().value.set(value);
         if value == old {
-            return;
+            return false;
         }
         self.setNeedsDisplayInRect(self.bounds());
-        self.send_action();
+        true
     }
 
     /// Track the drag (or a plain click) to the event's X position.
@@ -439,7 +446,10 @@ impl WidthSliderView {
             / (bounds.size.width - 2.0 * SLIDER_KNOB_RADIUS))
         .clamp(0.0, 1.0);
         let (min, max) = self.ivars().range.get();
-        self.set_value(min + (max - min) * frac);
+        let value = min + (max - min) * frac;
+        if self.store_value(value) {
+            self.send_action();
+        }
     }
 
     /// Swap the value range the track maps onto (stroke widths ↔ text
@@ -1078,9 +1088,10 @@ impl ToolbarView {
         self.update_page_buttons(state.can_page_prev, state.can_page_next);
         self.update_upload_button(state.uploading);
         self.show_color(state.color);
-        // The slider skips an equal value, so a push never re-enters the
-        // slider handler as a phantom drag; the range rides along, so a
-        // mode switch (width ↔ text size) lands in the same push.
+        // The push is silent (`setDoubleValue:` never fires the action),
+        // so a state push cannot re-enter the slider handler as a phantom
+        // drag; the range rides along, so a mode switch (width ↔ text
+        // size) lands in the same push.
         if let Some(slider) = self.ivars().width_slider.borrow().as_ref() {
             slider.set_range(state.slider_range);
             slider.set_double_value(state.slider_value);
