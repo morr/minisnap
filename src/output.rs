@@ -224,6 +224,31 @@ pub fn save_to_file(image: &CGImage, dir: &Path, retention: u32, scale: f64) -> 
     Ok(path)
 }
 
+/// The effect pipeline of a finished selection, in the order the app has
+/// always run it: crop the T0 frame to the top-left-origin pixel `rect`,
+/// shutter sound, pasteboard, silent save with the capture `scale`.
+/// Returns the saved path; an empty selection or a failed save is an `Err`
+/// in the log wording. A pasteboard failure is only logged — saving
+/// continues. Main thread: the shutter and the pasteboard want it.
+pub fn emit_shot(
+    frame: &CGImage,
+    rect: CGRect,
+    scale: f64,
+    dir: &Path,
+    retention: u32,
+) -> Result<PathBuf, String> {
+    let Some(image) = crop(frame, rect) else {
+        return Err(format!("empty selection rect {rect:?}"));
+    };
+    crate::sound::play_shutter();
+    if let Err(e) = copy_to_pasteboard(&image) {
+        crate::log!("output: pasteboard: {e}");
+    }
+    let path = save_to_file(&image, dir, retention, scale)?;
+    crate::log!("output: saved {}", path.display());
+    Ok(path)
+}
+
 /// The newest shot file in `dir`, if any. A missing or empty folder reads
 /// as None.
 pub fn latest_shot(dir: &Path) -> Option<PathBuf> {
@@ -461,6 +486,47 @@ mod tests {
         assert_ne!(path, second);
         assert!(second.to_string_lossy().ends_with("_2.png"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_shot_saves_crop_and_continues_past_pasteboard() {
+        let dir = std::env::temp_dir().join(format!("minisnap-output-emit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let frame = synthetic_frame();
+        let rect = CGRect::new(CGPoint::new(16.0, 32.0), CGSize::new(32.0, 32.0));
+
+        let path = emit_shot(&frame, rect, 1.0, &dir, 100).expect("emit");
+        assert!(path.is_file(), "crop saved");
+        // A valid PNG starts with the well-known signature.
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        // The pasteboard step ran before the save: under the test harness
+        // there is no main thread, the real pasteboard is refused, and the
+        // refusal is logged while saving still proceeds.
+        let (lines, _) = crate::logbuf::read_from(0);
+        assert!(
+            lines.iter().any(|l| l.contains("output: pasteboard:")),
+            "pasteboard step logged"
+        );
+
+        // A second emit in the same second gets a collision number, not an
+        // overwrite.
+        let second = emit_shot(&frame, rect, 1.0, &dir, 100).expect("emit again");
+        assert_ne!(path, second);
+        assert!(second.to_string_lossy().ends_with("_2.png"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_shot_rejects_empty_selections_without_saving() {
+        let dir =
+            std::env::temp_dir().join(format!("minisnap-output-emit-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let frame = synthetic_frame();
+        let err = emit_shot(&frame, CGRect::ZERO, 1.0, &dir, 100).unwrap_err();
+        assert!(err.contains("empty selection rect"), "{err}");
+        assert!(!dir.exists(), "nothing saved for an empty selection");
     }
 
     #[test]
