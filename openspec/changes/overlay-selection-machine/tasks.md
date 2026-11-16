@@ -2,7 +2,7 @@
 
 ## 1. Геометрия
 
-- [ ] 1.1 В `capture::geometry` добавить `display_point_to_sckit(point, display_height_pt, display_frame_sckit)` с юнит-тестами (флип + оффсет origin; точка на разных высотах) и тестом эквивалентности `point_to_sckit(p, primary_height) == display_point_to_sckit(p, primary_height, фрейм primary-дисплея с нулевым origin)`; в доки `point_to_sckit` — связь с новым примитивом. Проверка: `cargo test` зелёный, новых предупреждений `cargo build` нет.
+- [x] 1.1 В `capture::geometry` добавить `display_point_to_sckit(point, display_height_pt, display_frame_sckit)` с юнит-тестами (флип + оффсет origin; точка на разных высотах) и тестом эквивалентности `point_to_sckit(p, primary_height) == display_point_to_sckit(p, primary_height, фрейм primary-дисплея с нулевым origin)`; в доки `point_to_sckit` — связь с новым примитивом. Проверка: `cargo test` зелёный, новых предупреждений `cargo build` нет.
 
 ## 2. Машина выделения
 

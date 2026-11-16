@@ -726,7 +726,10 @@ mod tests {
 pub mod geometry {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
-    /// AppKit global point → ScreenCaptureKit global point.
+    /// AppKit global point → ScreenCaptureKit global point. The global
+    /// point is display-local for the primary display, whose SCKit frame
+    /// origin is the zero of the SCKit global space — the primary-display
+    /// special case of `display_point_to_sckit` (pinned by a test).
     pub fn point_to_sckit(point: CGPoint, primary_height_pt: f64) -> CGPoint {
         CGPoint::new(point.x, primary_height_pt - point.y)
     }
@@ -868,6 +871,21 @@ pub mod geometry {
         CGPoint::new(
             (point.x - frame.origin.x) * scale,
             (point.y - frame.origin.y) * scale,
+        )
+    }
+
+    /// Display-local AppKit point → ScreenCaptureKit global point: the
+    /// display's own height flips Y, the display's SCKit frame origin
+    /// moves the result into the global SCKit space. The general form
+    /// behind `point_to_sckit`.
+    pub fn display_point_to_sckit(
+        point: CGPoint,
+        display_height_pt: f64,
+        display_frame_sckit: CGRect,
+    ) -> CGPoint {
+        CGPoint::new(
+            display_frame_sckit.origin.x + point.x,
+            display_frame_sckit.origin.y + (display_height_pt - point.y),
         )
     }
 
@@ -1108,6 +1126,37 @@ pub mod geometry {
         fn display_point_maps_to_pixel() {
             let p = display_point_to_pixel(CGPoint::new(100.0, 450.0), 600.0, 2.0);
             assert_eq!((p.x, p.y), (200.0, 300.0));
+        }
+
+        #[test]
+        fn display_point_maps_to_sckit_global() {
+            // A 900pt display whose SCKit frame sits at y=1080: its local
+            // bottom-left maps to global y=1980, top-left to y=1080.
+            let frame = rect(0.0, 1080.0, 1440.0, 900.0);
+            let p = display_point_to_sckit(CGPoint::new(100.0, 0.0), 900.0, frame);
+            assert_eq!((p.x, p.y), (100.0, 1980.0));
+            let p = display_point_to_sckit(CGPoint::new(100.0, 900.0), 900.0, frame);
+            assert_eq!((p.x, p.y), (100.0, 1080.0));
+            // Mid-height and an origin offset along X.
+            let frame = rect(1440.0, 0.0, 1920.0, 1080.0);
+            let p = display_point_to_sckit(CGPoint::new(10.0, 540.0), 1080.0, frame);
+            assert_eq!((p.x, p.y), (1450.0, 540.0));
+        }
+
+        #[test]
+        fn point_to_sckit_is_the_primary_display_case() {
+            // The primary display's SCKit frame origin is the zero of the
+            // global SCKit space, so both primitives must agree on it.
+            let primary = rect(0.0, 0.0, 1440.0, 900.0);
+            for point in [
+                CGPoint::new(0.0, 0.0),
+                CGPoint::new(100.0, 450.0),
+                CGPoint::new(1440.0, 900.0),
+            ] {
+                let p = display_point_to_sckit(point, 900.0, primary);
+                let q = point_to_sckit(point, 900.0);
+                assert_eq!((p.x, p.y), (q.x, q.y));
+            }
         }
 
         #[test]
