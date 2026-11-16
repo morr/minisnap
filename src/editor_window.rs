@@ -967,6 +967,23 @@ impl EditorView {
         let plan = sync::sync_plan(made_element, size_before, size_after, selection_alive);
         if plan.selection == sync::Selection::Clear {
             ivars.selection.set(None);
+        } else {
+            // The plan kept a selection: if it sits on a stroke-bearing
+            // element, its width becomes the width for new elements — the
+            // rule the redraw's read path used to enforce. A selection
+            // made outside a command (a click, an agent Select) does not
+            // run through here and leaves the width alone.
+            let width = ivars.selection.get().and_then(|id| {
+                ivars
+                    .shot
+                    .borrow()
+                    .as_ref()
+                    .and_then(|shot| shot.doc.element(id))
+                    .and_then(|el| stroke_width_of(&el.kind))
+            });
+            if let Some(width) = width {
+                ivars.stroke_width.set(width);
+            }
         }
         if plan.drop_tool {
             ivars.tool.set(None);
@@ -980,8 +997,10 @@ impl EditorView {
     }
 
     /// Snapshot the toolbar state from the live document and ivars through
-    /// the pure reduction. A selected stroke-bearing element pins the
-    /// slider — and, as ever, the width for new elements — to its own.
+    /// the pure reduction — a read that never mutates. A selected
+    /// stroke-bearing element pins the slider knob to its own width; the
+    /// width for new elements follows the slider's own events (and the
+    /// sync entry's selection step), not the reads.
     fn toolbar_state(&self) -> ToolbarState {
         let ivars = self.ivars();
         // While the field editor is open the slider is the size slider: it
@@ -1011,19 +1030,13 @@ impl EditorView {
             can_page_next,
             ivars.uploading.get(),
         );
-        if text_input.is_none() && state.slider_value != ivars.stroke_width.get() {
-            // The slider pinned to a stroked selection: its width becomes
-            // the width for new elements, like every redraw has done.
-            ivars.stroke_width.set(state.slider_value);
-        }
         state
     }
 
     /// Snapshot for the agent server: the document and interaction state
     /// in journal terms. The reduction is the same `toolbar_state` the
-    /// toolbar lives off (its stroke-width pinning is the idempotent
-    /// redraw behavior, not a mutation a read invents). No shot — the
-    /// shell state with an empty document.
+    /// toolbar lives off — a pure read. No shot — the shell state with an
+    /// empty document.
     fn agent_state(&self) -> EditorState {
         let ivars = self.ivars();
         let (image_width, image_height) = self.image_size();
