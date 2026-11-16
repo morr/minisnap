@@ -987,6 +987,7 @@ impl AppController {
             unsafe {
                 window.upload.token_field.setDelegate(Some(delegate));
                 window.upload.project_field.setDelegate(Some(delegate));
+                window.upload.proxy_field.setDelegate(Some(delegate));
             }
         }
         // Ordering the window key must wait until the tray menu stops
