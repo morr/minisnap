@@ -115,6 +115,14 @@ enum FinishRequest {
     Cancelled,
 }
 
+/// The axis-aligned rectangle spanned by the drag start and the cursor.
+fn rect_between(start: CGPoint, point: CGPoint) -> CGRect {
+    CGRect::new(
+        CGPoint::new(start.x.min(point.x), start.y.min(point.y)),
+        CGSize::new((point.x - start.x).abs(), (point.y - start.y).abs()),
+    )
+}
+
 /// The rules of one overlay selection session. The view holds one for
 /// the whole process; `begin`/`retarget` walk it between sessions and
 /// targets.
@@ -222,10 +230,7 @@ impl SelectionSession {
             raw,
             CGRect::new(CGPoint::ZERO, self.info.display_size_pt),
         );
-        let rect = CGRect::new(
-            CGPoint::new(start.x.min(point.x), start.y.min(point.y)),
-            CGSize::new((point.x - start.x).abs(), (point.y - start.y).abs()),
-        );
+        let rect = rect_between(start, point);
         let pixel_rect = geometry::selection_to_pixel_rect(
             rect,
             self.info.display_size_pt,
@@ -261,10 +266,7 @@ impl SelectionSession {
         if moved {
             // Drag: normalize the selection and crop in pixel space.
             let rect = geometry::intersect(
-                CGRect::new(
-                    CGPoint::new(start.x.min(raw.x), start.y.min(raw.y)),
-                    CGSize::new((raw.x - start.x).abs(), (raw.y - start.y).abs()),
-                ),
+                rect_between(start, raw),
                 CGRect::new(CGPoint::ZERO, self.info.display_size_pt),
             );
             let pixel_rect = geometry::selection_to_pixel_rect(
