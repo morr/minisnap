@@ -14,15 +14,15 @@ description: Map of the minisnap shot-editor domain (src/editor_window.rs + src/
 | Модуль | Ответственность |
 |---|---|
 | `src/editor_window.rs` | окно и канвас `EditorView`: карточка изображения, ввод текста, хром рамки кропа; обработчики мыши тонкие — пересылка в машину; команды документа проходят единый вход «применить и синхронизировать» (`apply_and_sync`, шесть точек — тонкие обёртки); тулбару собирает `ToolbarState` чистым чтением |
-| `src/editor_toolbar.rs` | тулбар и хром окна (`ToolbarView` — полоса-панель); вход — `set_state(ToolbarState)`, выход — `ToolbarEvent` через один колбэк (включая `ArrowParam*` от тюнера); чистая редукция `toolbar_state` с юнит-тестами без окна |
+| `src/editor_toolbar.rs` | тулбар и хром окна (`ToolbarView` — полоса-панель); вход — `set_state(ToolbarState)`, выход — `ToolbarEvent` через один колбэк (включая `ArrowParam*` от тюнера); чистая редукция `toolbar_state` с юнит-тестами без окна — плоские входы (флаги истории, выделенный `Option<&Element>`), документа она не видит |
 | `src/editor_arrow_tuner.rs` | debug-тюнер стрелки под `MINISNAP_ARROW_DEBUG`: наружу — `ToolbarEvent::ArrowParam*` через колбэк того же вида, что у тулбара |
 | `src/plates.rs` | общая механика подсвеченных подложек и hover для кнопок тулбара и свотчей палитры |
-| `src/editor/mod.rs` | документ: элементы и журнал команд; undo/redo — реплей; одна функция клампов кропа |
+| `src/editor/mod.rs` | документ: элементы и журнал команд; undo/redo — реплей; одна функция клампов кропа; рядом с мутаторами (`shift_element`/`set_endpoint`, …) — capability-запросы `Element` (`is_textlike`, `stroke_width`, `recolorable`, `endpoints`, `block_rect`): по одному exhaustive match на вопрос, потребители их зовут вместо собственных match-ов по `ElementKind` |
 | `src/editor/drag.rs` | машина драга — чистый модуль без AppKit: мышь в пикселях на входе, `render_list`, `Command` и сигналы на выходе; четыре семьи состояния — `Drag`, двухфазный коллаут, текст (`TextDraft`), рамка кропа/ресайза; юнит-тесты через interface |
 | `src/editor/arrow.rs` | геометрия стрелки-клина: параметризация, силуэт, отрисовка; единственный глобал домена — живые крутилки стрелки |
 | `src/editor/render.rs` | чистый композит: рендер элементов, пикселизация блюра, `callout_tail` |
 | `src/editor/hit_test.rs` | кто под кликом; силуэт стрелки — из `arrow.rs`, хвост коллаута — из `render.rs` |
-| `src/editor/session.rs` | сессии в tmp, автосейв после каждой команды |
+| `src/editor/session.rs` | сессии в tmp, автосейв после каждой команды; `doc` и `shot_path` приватные — снаружи только читатели-методы (`elements`, `element`, `base`, `next_element_id`, `can_undo`/`can_redo`, `shot_path`), мутация возможна лишь через `apply`/`apply_width`/`apply_text_size`/`undo`/`redo`, и каждый из них persist-ит — рассинхрон файла от окна не выражается |
 | `src/editor/shot_list.rs` | список снимков — кеш листания ◄/►: листинг папки сохранения и позиция открытого снимка; перечитывается событиями (показ снимка, листание), `neighbors`/`page` читают кеш; листинг внедряется — юнит-тесты без диска |
 | `src/editor/sync.rs` | план синхронизации: чистая `sync_plan` из фактов команды (элемент создан, размер базы до/после, живость выделения) в `{ drop_tool, selection: Keep|Clear, refit }`; юнит-тесты покрывают все комбинации фактов |
 | `src/editor/text.rs` | замеры и отрисовка текста (Core Text) |

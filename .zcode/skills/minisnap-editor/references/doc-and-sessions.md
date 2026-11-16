@@ -16,7 +16,7 @@
 
 ## `OpenShot` и автосохранение
 
-- `OpenShot { doc, shot_path, sessions_root }`. Любая операция (`apply`, `apply_width`, `undo`, `redo`) заканчивается `persist`: `render_composite(doc.base(), doc.elements())` → `output::encode_png_atomic(&composite, &shot_path)` + `store_commands(root, path, doc.applied_log())`. Файл снимка после каждой команды соответствует изображению в окне. Ошибка `persist` возвращается строкой и печатается вызывающим (окно), но не откатывает `doc` — возможна рассинхронизация файла и состояния до следующей успешной записи.
+- `OpenShot { doc, shot_path, sessions_root }` — поля приватные: наружу только читатели (`base`, `elements`, `element`, `next_element_id`, `can_undo`/`can_redo`, `shot_path`, `file_name`), мутация достижима лишь через методы ниже — приватность и есть структурная гарантия автосейва. Любая операция (`apply`, `apply_width`, `apply_text_size`, `undo`, `redo`) заканчивается `persist`: `render_composite(doc.base(), doc.elements())` → `output::encode_png_atomic(&composite, &shot_path)` + `store_commands(root, path, doc.applied_log())`. Файл снимка после каждой команды соответствует изображению в окне. Ошибка `persist` возвращается строкой и печатается вызывающим (окно), но не откатывает `doc` — возможна рассинхронизация файла и состояния до следующей успешной записи.
 - `OpenShot::open(path, root)`: `load` удался (есть читаемый `original.png` и валидный `commands.json`) → `EditorDoc::new(original)` + реплей всех команд файла. Любая неудача (нет каталога, не читается оригинал, нет или битый JSON, ошибки только в stderr) → fresh: файл снимка декодируется и становится `original`, тут же `store_original` в новую сессию. Redo-хвост в файл не пишется — после переоткрытия redo нет.
 
 ## Сессии на диске
