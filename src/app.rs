@@ -1155,20 +1155,17 @@ impl AppController {
             // row; nothing to persist.
             prefs::PrefsEvent::RecordingCancelled(_) => {}
             // The upload-section checkbox flipped: persist the enabled
-            // state right away and repaint (the fields' visibility rides
-            // in the state).
+            // state right away. The window has already shown/hidden the
+            // fields — nothing to repaint here.
             prefs::PrefsEvent::ProviderToggled(enabled) => {
-                {
-                    let mut config = self.ivars().config.borrow_mut();
-                    config.upload.artifacts.enabled = enabled;
-                    if let Some(path) = Config::standard_path() {
-                        if let Err(e) = config.save_to(&path) {
-                            crate::log!("prefs: cannot save config: {e}");
-                        }
+                let mut config = self.ivars().config.borrow_mut();
+                config.upload.artifacts.enabled = enabled;
+                if let Some(path) = Config::standard_path() {
+                    if let Err(e) = config.save_to(&path) {
+                        crate::log!("prefs: cannot save config: {e}");
                     }
                 }
                 crate::log!("prefs: upload provider enabled={enabled}");
-                self.push_prefs_state();
             }
             // The upload-section text fields changed (every keystroke):
             // persist the token, project and proxy right away, so the next

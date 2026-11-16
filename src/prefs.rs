@@ -44,49 +44,16 @@ const ROW_SPACING: f64 = 14.0;
 /// was built on the same share).
 const ROW_HEIGHT: f64 = 29.0;
 
-/// Which config value one field row edits.
-#[derive(Clone, Copy, PartialEq)]
-enum FieldKey {
-    Token,
-    Project,
-    Proxy,
-}
-
-/// One field row of a provider section: what it shows, what it edits.
-struct UploadField {
-    key: FieldKey,
-    label: &'static str,
-    placeholder: &'static str,
-}
-
-/// The upload-provider registry: what the upload section shows. A future
-/// hosting provider adds an entry here, its config section and a
-/// `build_backend` branch; the section rows are built from the entry.
-struct UploadProvider {
-    title: &'static str,
-    fields: &'static [UploadField],
-}
-
-const UPLOAD_PROVIDERS: &[UploadProvider] = &[UploadProvider {
-    title: "Artifacts",
-    fields: &[
-        UploadField {
-            key: FieldKey::Token,
-            label: "Access token",
-            placeholder: "paste your artifacts token",
-        },
-        UploadField {
-            key: FieldKey::Project,
-            label: "Project",
-            placeholder: "project namespace",
-        },
-        UploadField {
-            key: FieldKey::Proxy,
-            label: "Proxy",
-            placeholder: "http://127.0.0.1:8118",
-        },
-    ],
-}];
+/// The upload section: one provider, its fields honestly named. A future
+/// second provider brings the registry back (an entry per provider, a
+/// config section and a `build_backend` branch each).
+const PROVIDER_TITLE: &str = "Artifacts";
+const TOKEN_LABEL: &str = "Access token";
+const TOKEN_PLACEHOLDER: &str = "paste your artifacts token";
+const PROJECT_LABEL: &str = "Project";
+const PROJECT_PLACEHOLDER: &str = "project namespace";
+const PROXY_LABEL: &str = "Proxy";
+const PROXY_PLACEHOLDER: &str = "http://127.0.0.1:8118";
 
 /// A snapshot of everything the preferences window displays, pushed as one
 /// value (the toolbar seam): the controller computes it from the config
@@ -196,7 +163,14 @@ define_class!(
             let Some(sender) = sender else { return };
             // SAFETY: the sender is the section's switch NSButton.
             let state: isize = unsafe { msg_send![sender, state] };
-            self.emit(PrefsEvent::ProviderToggled(state == NSControlStateValueOn));
+            let enabled = state == NSControlStateValueOn;
+            // The section's show/hide is pure window UI: it happens here,
+            // before the controller hears about the flip.
+            self.set_provider_fields_visible(enabled);
+            if let Some(snapshot) = self.ivars().state.borrow_mut().as_mut() {
+                snapshot.upload_enabled = enabled;
+            }
+            self.emit(PrefsEvent::ProviderToggled(enabled));
         }
     }
 
@@ -538,13 +512,12 @@ pub(crate) fn build(
     stack.addArrangedSubview(&capture_upload_row);
     stack.addArrangedSubview(&open_row);
 
-    // The upload section: one checkbox row per registry provider, its
-    // field rows under it (arranged only while the checkbox is on).
-    let provider = &UPLOAD_PROVIDERS[0];
+    // The upload section: the provider checkbox, its field rows under it
+    // (arranged only while the checkbox is on).
     // SAFETY: class convenience constructor, no external invariants.
     let checkbox = unsafe {
         NSButton::checkboxWithTitle_target_action(
-            &NSString::from_str(provider.title),
+            &NSString::from_str(PROVIDER_TITLE),
             None,
             None,
             mtm,
@@ -558,25 +531,21 @@ pub(crate) fn build(
     stack.addArrangedSubview(&checkbox);
 
     let mut field_rows = Vec::new();
-    let mut token_field = None;
-    let mut project_field = None;
-    let mut proxy_field = None;
-    for field_spec in provider.fields {
-        let value = match field_spec.key {
-            FieldKey::Token => upload_provider.token.as_str(),
-            FieldKey::Project => upload_provider.project.as_str(),
-            FieldKey::Proxy => upload_provider.proxy.as_str(),
-        };
-        let (row_stack, field) = field_row(mtm, field_spec.label, field_spec.placeholder, value);
-        match field_spec.key {
-            FieldKey::Token => token_field = Some(field.clone()),
-            FieldKey::Project => project_field = Some(field.clone()),
-            FieldKey::Proxy => proxy_field = Some(field.clone()),
-        }
+    let (token_row, token_field) =
+        field_row(mtm, TOKEN_LABEL, TOKEN_PLACEHOLDER, &upload_provider.token);
+    let (project_row, project_field) = field_row(
+        mtm,
+        PROJECT_LABEL,
+        PROJECT_PLACEHOLDER,
+        &upload_provider.project,
+    );
+    let (proxy_row, proxy_field) =
+        field_row(mtm, PROXY_LABEL, PROXY_PLACEHOLDER, &upload_provider.proxy);
+    for row_stack in [&token_row, &project_row, &proxy_row] {
         if upload_provider.enabled {
-            stack.addArrangedSubview(&row_stack);
+            stack.addArrangedSubview(row_stack);
         }
-        field_rows.push(row_stack);
+        field_rows.push(row_stack.clone());
     }
 
     let view = PrefsView::with_controls(
@@ -588,9 +557,9 @@ pub(crate) fn build(
             capture_upload_button,
             open_button,
             checkbox,
-            token_field: token_field.expect("registry must define the token field"),
-            project_field: project_field.expect("registry must define the project field"),
-            proxy_field: proxy_field.expect("registry must define the proxy field"),
+            token_field,
+            project_field,
+            proxy_field,
             field_rows,
             recorder: RefCell::new(Recorder::idle()),
             monitor: RefCell::new(None),
