@@ -1099,8 +1099,14 @@ impl AppController {
         if let Some(editor) = self.ivars().editor.borrow().as_ref() {
             editor.set_uploading(true);
         }
-        let jobs = self.ivars().jobs_tx.clone();
-        if let Err(e) = upload::upload_file(backend.as_ref(), path, jobs) {
+        // The backend reports on its session queue; the wrapper is where a
+        // foreign outcome becomes app work — one send, the tick pumps the
+        // rest onto the main thread (`mpsc::Sender` is `Send`).
+        let jobs_tx = self.ivars().jobs_tx.clone();
+        let on_done = move |result: Result<String, String>| {
+            let _ = jobs_tx.send(MainJob::UploadFinished { result });
+        };
+        if let Err(e) = upload::upload_file(backend.as_ref(), path, Box::new(on_done)) {
             // A local read failure never reaches the server; roll the
             // button state back.
             if let Some(editor) = self.ivars().editor.borrow().as_ref() {
