@@ -521,10 +521,9 @@ fn render_window(window: &SCWindow) -> Option<Retained<CGImage>> {
 fn patch_at(image: &CGImage, point: CGPoint, frame: CGRect, scale: f64) -> Option<Vec<u8>> {
     const RADIUS: f64 = 3.0;
     let side = 2.0 * RADIUS + 1.0;
-    let cx = (point.x - frame.origin.x) * scale;
-    let cy = (point.y - frame.origin.y) * scale;
-    let x0 = (cx - RADIUS).floor().max(0.0);
-    let y0 = (cy - RADIUS).floor().max(0.0);
+    let px = geometry::frame_point_to_pixel(point, frame, scale);
+    let x0 = (px.x - RADIUS).floor().max(0.0);
+    let y0 = (px.y - RADIUS).floor().max(0.0);
     if x0 + side > CGImage::width(Some(image)) as f64
         || y0 + side > CGImage::height(Some(image)) as f64
     {
@@ -861,6 +860,17 @@ pub mod geometry {
         intersect(px, image_bounds)
     }
 
+    /// A point in a top-left-origin point frame (the captured display's
+    /// SCKit frame, a window frame) → pixel point of the image covering
+    /// that frame: the point analogue of `window_frame_to_pixel_rect`.
+    pub fn frame_point_to_pixel(point: CGPoint, frame: CGRect, scale: f64) -> CGPoint {
+        let scale = if scale > 0.0 { scale } else { 1.0 };
+        CGPoint::new(
+            (point.x - frame.origin.x) * scale,
+            (point.y - frame.origin.y) * scale,
+        )
+    }
+
     /// Display-local AppKit point → pixel point in the captured image.
     pub fn display_point_to_pixel(point: CGPoint, display_height_pt: f64, scale: f64) -> CGPoint {
         CGPoint::new(point.x * scale, (display_height_pt - point.y) * scale)
@@ -1067,6 +1077,19 @@ pub mod geometry {
             );
             assert_eq!((px.origin.x, px.origin.y), (200.0, 200.0));
             assert_eq!((px.size.width, px.size.height), (400.0, 200.0));
+        }
+
+        #[test]
+        fn frame_point_maps_to_pixel_by_origin_and_scale() {
+            // The point analogue of window_frame_to_pixel_rect: origin
+            // offset and scale, no flip (both spaces grow down).
+            let p = frame_point_to_pixel(CGPoint::new(110.0, 60.0), rect(10.0, 20.0, 800.0, 600.0), 1.0);
+            assert_eq!((p.x, p.y), (100.0, 40.0));
+            let p = frame_point_to_pixel(CGPoint::new(110.0, 60.0), rect(10.0, 20.0, 800.0, 600.0), 2.0);
+            assert_eq!((p.x, p.y), (200.0, 80.0));
+            // A display left of the primary keeps its negative origin.
+            let p = frame_point_to_pixel(CGPoint::new(-900.0, 100.0), rect(-1000.0, 0.0, 1000.0, 800.0), 2.0);
+            assert_eq!((p.x, p.y), (200.0, 200.0));
         }
 
         #[test]
