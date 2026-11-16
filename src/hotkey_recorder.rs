@@ -44,6 +44,7 @@ impl Recorder {
         if row != prefs::ROW_CAPTURE
             && row != prefs::ROW_CAPTURE_EDIT
             && row != prefs::ROW_OPEN_LATEST
+            && row != prefs::ROW_CAPTURE_UPLOAD
         {
             return false;
         }
@@ -89,7 +90,7 @@ impl Recorder {
 mod tests {
     use super::*;
     use global_hotkey::hotkey::Code;
-    use prefs::{ROW_CAPTURE, ROW_CAPTURE_EDIT, ROW_OPEN_LATEST};
+    use prefs::{ROW_CAPTURE, ROW_CAPTURE_EDIT, ROW_CAPTURE_UPLOAD, ROW_OPEN_LATEST};
 
     const ESC: u16 = 0x35;
     const KEY_A: u16 = 0x00;
@@ -107,8 +108,8 @@ mod tests {
     }
 
     #[test]
-    fn begin_rejects_unknown_rows_and_re_entry_but_accepts_the_three_rows() {
-        for row in [ROW_CAPTURE, ROW_CAPTURE_EDIT, ROW_OPEN_LATEST] {
+    fn begin_rejects_unknown_rows_and_re_entry_but_accepts_every_row() {
+        for row in [ROW_CAPTURE, ROW_CAPTURE_EDIT, ROW_OPEN_LATEST, ROW_CAPTURE_UPLOAD] {
             let mut machine = Recorder::idle();
             assert!(machine.begin(row), "each recorder row can start a recording");
             assert_eq!(machine.recording_row(), Some(row));
