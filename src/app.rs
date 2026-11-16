@@ -87,7 +87,7 @@ pub(crate) enum MainJob {
     Agent(crate::agent_server::MainJobAgent),
 }
 
-struct AppIvars {
+pub(crate) struct AppIvars {
     // NSStatusBar keeps only a weak reference to its items; holding the
     // retained copy here keeps the tray icon alive for the process lifetime.
     #[allow(dead_code)]
@@ -131,7 +131,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = AppIvars]
-    struct AppController;
+    pub(crate) struct AppController;
 
     unsafe impl NSObjectProtocol for AppController {}
 
@@ -209,7 +209,7 @@ define_class!(
             let tag: isize = unsafe { msg_send![sender, tag] };
             let started = self.ivars().recorder.borrow_mut().begin(tag);
             if started {
-                self.update_prefs_row_titles();
+                self.push_prefs_state();
             }
         }
 
@@ -231,9 +231,7 @@ define_class!(
                 }
             }
             crate::log!("prefs: upload provider enabled={enabled}");
-            if let Some(prefs) = self.ivars().prefs.borrow().as_ref() {
-                prefs.set_provider_fields_visible(enabled);
-            }
+            self.push_prefs_state();
         }
 
         #[unsafe(method(quit:))]
@@ -969,37 +967,8 @@ impl AppController {
                 &open_combo,
                 &upload_provider,
                 &self.ivars().checkout_label,
+                self,
             ));
-            let window = slot.as_ref().unwrap();
-            for button in [
-                &window.capture_button,
-                &window.capture_edit_button,
-                &window.capture_upload_button,
-                &window.open_button,
-            ] {
-                // SAFETY: target is this controller, whose selector lives as
-                // long as the process.
-                unsafe {
-                    button.setTarget(Some(self));
-                    button.setAction(Some(sel!(prefsRowClicked:)));
-                }
-            }
-            // The upload section: the checkbox toggles the provider, the
-            // fields edit it through the text-editing delegate.
-            let checkbox = &window.upload.checkbox;
-            // SAFETY: target is this controller (see above).
-            unsafe {
-                checkbox.setTarget(Some(self));
-                checkbox.setAction(Some(sel!(uploadProviderToggled:)));
-            }
-            let delegate = ProtocolObject::from_ref(self);
-            // SAFETY: the delegate is this controller, whose selector lives
-            // as long as the process; the fields outlive nothing past it.
-            unsafe {
-                window.upload.token_field.setDelegate(Some(delegate));
-                window.upload.project_field.setDelegate(Some(delegate));
-                window.upload.proxy_field.setDelegate(Some(delegate));
-            }
         }
         // Ordering the window key must wait until the tray menu stops
         // tracking; a one-shot timer in the default run loop mode fires on
@@ -1251,52 +1220,35 @@ impl AppController {
                 config.capture_hotkey, config.open_hotkey
             );
         }
-        self.update_prefs_row_titles();
+        self.push_prefs_state();
     }
 
-    /// Refresh the two row buttons from the config; the row being recorded
-    /// shows the prompt instead of its combination.
-    fn update_prefs_row_titles(&self) {
+    /// Push the current config (and the recorder's row, if any) into the
+    /// preferences window as one state snapshot.
+    fn push_prefs_state(&self) {
         let prefs_guard = self.ivars().prefs.borrow();
         let Some(prefs_window) = prefs_guard.as_ref() else {
             return;
         };
         let config = self.ivars().config.borrow();
-        let recording = self.ivars().recorder.borrow().recording_row();
-        let capture_title = match recording {
-            Some(row) if row == prefs::ROW_CAPTURE => "Press keys…".to_string(),
-            _ => hotkeys::render_combo(config.capture_hotkey.mods, config.capture_hotkey.key),
-        };
-        let edit_title = match recording {
-            Some(row) if row == prefs::ROW_CAPTURE_EDIT => "Press keys…".to_string(),
-            _ => hotkeys::render_combo(
+        let state = prefs::PrefsState {
+            capture_combo: hotkeys::render_combo(config.capture_hotkey.mods, config.capture_hotkey.key),
+            capture_edit_combo: hotkeys::render_combo(
                 config.capture_edit_hotkey.mods,
                 config.capture_edit_hotkey.key,
             ),
-        };
-        let open_title = match recording {
-            Some(row) if row == prefs::ROW_OPEN_LATEST => "Press keys…".to_string(),
-            _ => hotkeys::render_combo(config.open_hotkey.mods, config.open_hotkey.key),
-        };
-        let upload_title = match recording {
-            Some(row) if row == prefs::ROW_CAPTURE_UPLOAD => "Press keys…".to_string(),
-            _ => hotkeys::render_combo(
+            capture_upload_combo: hotkeys::render_combo(
                 config.capture_upload_hotkey.mods,
                 config.capture_upload_hotkey.key,
             ),
+            open_combo: hotkeys::render_combo(config.open_hotkey.mods, config.open_hotkey.key),
+            recording_row: self.ivars().recorder.borrow().recording_row(),
+            upload_enabled: config.upload.artifacts.enabled,
+            token: config.upload.artifacts.token.clone(),
+            project: config.upload.artifacts.project.clone(),
+            proxy: config.upload.artifacts.proxy.clone(),
         };
-        prefs_window
-            .capture_button
-            .setTitle(&NSString::from_str(&capture_title));
-        prefs_window
-            .capture_edit_button
-            .setTitle(&NSString::from_str(&edit_title));
-        prefs_window
-            .capture_upload_button
-            .setTitle(&NSString::from_str(&upload_title));
-        prefs_window
-            .open_button
-            .setTitle(&NSString::from_str(&open_title));
+        prefs_window.set_state(&state);
     }
 
     /// The upload-section text fields changed (every keystroke): persist
@@ -1309,9 +1261,7 @@ impl AppController {
         };
         let mut config = self.ivars().config.borrow_mut();
         let artifacts = &mut config.upload.artifacts;
-        let token = prefs_window.upload.token_field.stringValue().to_string();
-        let project = prefs_window.upload.project_field.stringValue().to_string();
-        let proxy = prefs_window.upload.proxy_field.stringValue().to_string();
+        let (token, project, proxy) = prefs_window.field_values();
         let changed =
             token != artifacts.token || project != artifacts.project || proxy != artifacts.proxy;
         artifacts.token = token;

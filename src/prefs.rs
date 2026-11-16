@@ -2,18 +2,23 @@
 //! (a provider checkbox with its fields), built in code (no xib).
 //!
 //! The window is created once and kept by the app controller; reopening
-//! from the menu just brings the existing one to the front.
+//! from the menu just brings the existing one to the front. The seam is
+//! the toolbar's: the controller pushes a `PrefsState` snapshot in
+//! (`set_state`) and never pokes at the individual controls.
 
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::ProtocolObject;
+use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSStackView, NSStackViewDistribution, NSTextField,
-    NSUserInterfaceLayoutOrientation, NSWindow, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSControlStateValueOff,
+    NSControlStateValueOn, NSLayoutAttribute, NSLayoutConstraintOrientation, NSStackView,
+    NSStackViewDistribution, NSTextField, NSUserInterfaceLayoutOrientation, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
+use crate::app::AppController;
 use crate::config::ArtifactsProviderConfig;
 
 /// Sender tags telling the recorder which hotkey a row edits.
@@ -50,13 +55,11 @@ struct UploadField {
 /// hosting provider adds an entry here, its config section and a
 /// `build_backend` branch; the section rows are built from the entry.
 struct UploadProvider {
-    id: &'static str,
     title: &'static str,
     fields: &'static [UploadField],
 }
 
 const UPLOAD_PROVIDERS: &[UploadProvider] = &[UploadProvider {
-    id: "artifacts",
     title: "Artifacts",
     fields: &[
         UploadField {
@@ -77,33 +80,52 @@ const UPLOAD_PROVIDERS: &[UploadProvider] = &[UploadProvider {
     ],
 }];
 
-/// Owned pieces of the preferences window that the controller updates.
+/// A snapshot of everything the preferences window displays, pushed as one
+/// value (the toolbar seam): the controller computes it from the config
+/// and the recorder machine and repaints through `set_state`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefsState {
+    /// Rendered combination shown by each recorder row button.
+    pub capture_combo: String,
+    pub capture_edit_combo: String,
+    pub capture_upload_combo: String,
+    pub open_combo: String,
+    /// The row currently recording a combination; its button shows the
+    /// "Press keys…" prompt instead of its combination.
+    pub recording_row: Option<isize>,
+    /// Whether the upload provider is enabled; its fields show only then.
+    pub upload_enabled: bool,
+    pub token: String,
+    pub project: String,
+    pub proxy: String,
+}
+
+/// Owned pieces of the preferences window. The controls are private: the
+/// outside repaints through `set_state` and reads nothing else.
 pub struct PrefsWindow {
     pub window: Retained<NSWindow>,
     /// "Capture Frozen Area" combo button (tag `ROW_CAPTURE`).
-    pub capture_button: Retained<NSButton>,
+    capture_button: Retained<NSButton>,
     /// "Capture and Edit" combo button (tag `ROW_CAPTURE_EDIT`).
-    pub capture_edit_button: Retained<NSButton>,
+    capture_edit_button: Retained<NSButton>,
     /// "Capture and Upload" combo button (tag `ROW_CAPTURE_UPLOAD`).
-    pub capture_upload_button: Retained<NSButton>,
+    capture_upload_button: Retained<NSButton>,
     /// "Open Latest Image" combo button (tag `ROW_OPEN_LATEST`).
-    pub open_button: Retained<NSButton>,
+    open_button: Retained<NSButton>,
     /// The upload section (one row per registry provider).
-    pub upload: UploadSectionUi,
+    upload: UploadSectionUi,
     /// The root vertical stack; the section rows are arranged here.
     stack: Retained<NSStackView>,
 }
 
 /// The upload section controls: the provider checkbox plus its fields,
 /// visible only while the checkbox is on.
-pub struct UploadSectionUi {
-    /// Provider id the section is built for.
-    pub provider_id: &'static str,
+struct UploadSectionUi {
     /// The enable checkbox (switch) of the provider row.
-    pub checkbox: Retained<NSButton>,
-    pub token_field: Retained<NSTextField>,
-    pub project_field: Retained<NSTextField>,
-    pub proxy_field: Retained<NSTextField>,
+    checkbox: Retained<NSButton>,
+    token_field: Retained<NSTextField>,
+    project_field: Retained<NSTextField>,
+    proxy_field: Retained<NSTextField>,
     /// The field rows; arranged subviews of the stack only while visible.
     field_rows: Vec<Retained<NSStackView>>,
 }
@@ -184,8 +206,63 @@ fn field_row(
 }
 
 impl PrefsWindow {
+    /// Repaint the window from the given snapshot: the row titles (the
+    /// recording row shows the prompt), the checkbox, the field values and
+    /// the field rows' visibility (with the window height refit).
+    /// Programmatic setters stay silent — `setState`/`setStringValue` fire
+    /// neither the button action nor the text-change delegate — so a push
+    /// never echoes back.
+    pub fn set_state(&self, state: &PrefsState) {
+        let recording = state.recording_row;
+        let title = |row: isize, combo: &str| -> String {
+            if recording == Some(row) {
+                "Press keys…".to_string()
+            } else {
+                combo.to_string()
+            }
+        };
+        self.capture_button
+            .setTitle(&NSString::from_str(&title(ROW_CAPTURE, &state.capture_combo)));
+        self.capture_edit_button.setTitle(&NSString::from_str(&title(
+            ROW_CAPTURE_EDIT,
+            &state.capture_edit_combo,
+        )));
+        self.capture_upload_button.setTitle(&NSString::from_str(&title(
+            ROW_CAPTURE_UPLOAD,
+            &state.capture_upload_combo,
+        )));
+        self.open_button
+            .setTitle(&NSString::from_str(&title(ROW_OPEN_LATEST, &state.open_combo)));
+        self.upload.checkbox.setState(if state.upload_enabled {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        self.upload
+            .token_field
+            .setStringValue(&NSString::from_str(&state.token));
+        self.upload
+            .project_field
+            .setStringValue(&NSString::from_str(&state.project));
+        self.upload
+            .proxy_field
+            .setStringValue(&NSString::from_str(&state.proxy));
+        self.set_provider_fields_visible(state.upload_enabled);
+    }
+
+    /// The current upload-field values. Transitional: the section reports
+    /// its edits through events once it moves behind the seam (until then
+    /// the controller reads the values through here).
+    pub fn field_values(&self) -> (String, String, String) {
+        (
+            self.upload.token_field.stringValue().to_string(),
+            self.upload.project_field.stringValue().to_string(),
+            self.upload.proxy_field.stringValue().to_string(),
+        )
+    }
+
     /// Reveal or hide the provider field rows and refit the window height.
-    pub fn set_provider_fields_visible(&self, visible: bool) {
+    fn set_provider_fields_visible(&self, visible: bool) {
         for field_row in &self.upload.field_rows {
             if visible {
                 // SAFETY: plain view accessor on the section's own rows.
@@ -207,10 +284,12 @@ impl PrefsWindow {
 }
 
 /// Build the preferences window with the given rendered combinations and
-/// the upload section values. Buttons start without a target; the
-/// controller attaches its action (and the field delegates).
+/// the upload section values. The row buttons and the checkbox act on the
+/// controller (transitional wiring: the window reports through its own
+/// events once the section moves behind the seam); the controller is also
+/// the text-change delegate of the fields.
 /// The window title carries the checkout label of the running instance.
-pub fn build(
+pub(crate) fn build(
     mtm: MainThreadMarker,
     capture_combo: &str,
     capture_edit_combo: &str,
@@ -218,6 +297,7 @@ pub fn build(
     open_combo: &str,
     upload_provider: &ArtifactsProviderConfig,
     checkout_label: &str,
+    target: &AppController,
 ) -> PrefsWindow {
     let field_rows_visible = usize::from(upload_provider.enabled);
     let window = unsafe {
@@ -311,13 +391,37 @@ pub fn build(
         field_rows.push(row_stack);
     }
     let upload = UploadSectionUi {
-        provider_id: provider.id,
         checkbox,
         token_field: token_field.expect("registry must define the token field"),
         project_field: project_field.expect("registry must define the project field"),
         proxy_field: proxy_field.expect("registry must define the proxy field"),
         field_rows,
     };
+
+    for button in [
+        &capture_button,
+        &capture_edit_button,
+        &capture_upload_button,
+        &open_button,
+    ] {
+        // SAFETY: target is the app controller, alive for the process.
+        unsafe {
+            button.setTarget(Some(target));
+            button.setAction(Some(sel!(prefsRowClicked:)));
+        }
+    }
+    // SAFETY: target is the app controller, alive for the process.
+    unsafe {
+        upload.checkbox.setTarget(Some(target));
+        upload.checkbox.setAction(Some(sel!(uploadProviderToggled:)));
+    }
+    let delegate = ProtocolObject::from_ref(target);
+    // SAFETY: the delegate is the app controller, alive for the process.
+    unsafe {
+        upload.token_field.setDelegate(Some(delegate));
+        upload.project_field.setDelegate(Some(delegate));
+        upload.proxy_field.setDelegate(Some(delegate));
+    }
 
     PrefsWindow {
         window,
