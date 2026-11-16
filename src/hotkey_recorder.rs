@@ -2,7 +2,7 @@
 //! window rows, free of AppKit.
 //!
 //! A row click starts a recording; the first keydown (fed to `feed` by the
-//! local event monitor in `app.rs`, after NSEvent unpacking) fixes the new
+//! local event monitor in `prefs.rs`, after NSEvent unpacking) fixes the new
 //! combination or is swallowed. Bare Esc cancels. A key with no modifiers
 //! is not a combination — it is swallowed and the recording keeps going,
 //! same as unknown key codes; a combination needs at least one modifier.

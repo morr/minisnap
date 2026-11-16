@@ -8,8 +8,10 @@
 //! through the single callback — it never pokes at the individual controls.
 
 use std::cell::RefCell;
+use std::ptr::NonNull;
 
-use objc2::rc::Retained;
+use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -17,11 +19,14 @@ use objc2_app_kit::{
     NSControlStateValueOn, NSControlTextEditingDelegate, NSLayoutAttribute,
     NSLayoutConstraintOrientation, NSStackView, NSStackViewDistribution, NSTextField,
     NSTextFieldDelegate, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask,
+    NSEvent, NSEventMask, NSEventType,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSString, NSNotification};
 
 use crate::config::ArtifactsProviderConfig;
+use crate::hotkey_recorder::{FeedOutcome, Recorder};
+use crate::hotkeys;
 use global_hotkey::hotkey::HotKey;
 
 /// Sender tags telling the recorder which hotkey a row edits.
@@ -148,6 +153,15 @@ struct PrefsViewIvars {
     proxy_field: Retained<NSTextField>,
     /// The field rows; arranged subviews of the stack only while visible.
     field_rows: Vec<Retained<NSStackView>>,
+    /// The hotkey recorder machine: which row (if any) is recording a new
+    /// combination. The rules live in `hotkey_recorder.rs`.
+    recorder: RefCell<Recorder>,
+    /// The local key-event monitor, installed for the length of a
+    /// recording; absent outside one.
+    monitor: RefCell<Option<Retained<AnyObject>>>,
+    /// The last pushed snapshot, kept so internal transitions (a row
+    /// starting or ending a recording) can repaint the titles from it.
+    state: RefCell<Option<PrefsState>>,
     /// The sink for everything the user does to the window.
     on_event: RefCell<Option<OnEvent>>,
 }
@@ -170,6 +184,11 @@ define_class!(
             // SAFETY: the sender is the clicked NSButton; `tag` is the
             // NSView accessor we stamped on the button when building.
             let tag: isize = unsafe { msg_send![sender, tag] };
+            if !self.ivars().recorder.borrow_mut().begin(tag) {
+                return;
+            }
+            self.install_key_monitor();
+            self.render_titles();
             self.emit(PrefsEvent::RowClicked(tag));
         }
 
@@ -214,14 +233,90 @@ impl PrefsView {
         }
     }
 
-    /// Repaint the controls from the given snapshot: the row titles (the
-    /// recording row shows the prompt), the checkbox, the field values and
-    /// the field rows' visibility (with the window height refit).
-    /// Programmatic setters stay silent — `setState`/`setStringValue` fire
-    /// neither the button action nor the text-change delegate — so a push
-    /// never echoes back.
-    fn set_state(&self, state: &PrefsState) {
-        let recording = state.recording_row;
+    /// Put the local key-event monitor up for a recording. NSEvent unpacking
+    /// only: the recording rules live in the `hotkey_recorder` machine.
+    fn install_key_monitor(&self) {
+        if self.ivars().monitor.borrow().is_some() {
+            return;
+        }
+        let weak = Weak::new(self);
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            let Some(view) = weak.load() else {
+                return event.as_ptr();
+            };
+            view.recorded_key_event(event)
+        });
+        match unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
+        } {
+            Some(monitor) => {
+                self.ivars().monitor.borrow_mut().replace(monitor);
+            }
+            None => crate::log!("prefs: cannot install the key event monitor"),
+        }
+    }
+
+    /// Take the monitor down. Runs in the same event-loop cycle as the
+    /// keydown that ended the recording — no event slips through after the
+    /// outcome (the in-flight one is the one being processed here).
+    fn remove_key_monitor(&self) {
+        let monitor = self.ivars().monitor.borrow_mut().take();
+        if let Some(monitor) = monitor {
+            // SAFETY: our Retained keeps the monitor alive past the call;
+            // removing it from inside its own handler is fine for the same
+            // reason.
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+
+    /// Local key-event monitor callback. While a row records, the first
+    /// keydown fixes the new combination (the event is swallowed); a bare
+    /// Esc cancels. Everything passes through untouched when not recording.
+    fn recorded_key_event(&self, event: NonNull<NSEvent>) -> *mut NSEvent {
+        let pointer = event.as_ptr();
+        let event = unsafe { event.as_ref() };
+        if event.r#type() != NSEventType::KeyDown {
+            return pointer;
+        }
+        let mods = hotkeys::modifiers_from_flags(event.modifierFlags());
+        let keycode = event.keyCode();
+        // The borrow must end before the arms run: finishing a recording
+        // repaints the row titles.
+        let recording_row = self.ivars().recorder.borrow().recording_row();
+        let outcome = self.ivars().recorder.borrow_mut().feed(mods, keycode);
+        match outcome {
+            FeedOutcome::Passthrough => pointer,
+            FeedOutcome::Swallowed => {
+                // A bare key or an unknown key code: not a combination.
+                crate::log!("prefs: key code {keycode:#04x} swallowed, still recording");
+                std::ptr::null_mut()
+            }
+            FeedOutcome::Cancelled => {
+                crate::log!("prefs: recording cancelled");
+                self.remove_key_monitor();
+                self.render_titles();
+                if let Some(row) = recording_row {
+                    self.emit(PrefsEvent::RecordingCancelled(row));
+                }
+                std::ptr::null_mut()
+            }
+            FeedOutcome::Recorded { row, hotkey } => {
+                self.remove_key_monitor();
+                self.render_titles();
+                self.emit(PrefsEvent::CombinationRecorded { row, hotkey });
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// Repaint the row buttons from the stored snapshot; the recording row
+    /// shows the prompt (the recorder is the live source of that fact).
+    fn render_titles(&self) {
+        let state_guard = self.ivars().state.borrow();
+        let Some(state) = state_guard.as_ref() else {
+            return;
+        };
+        let recording = self.ivars().recorder.borrow().recording_row();
         let title = |row: isize, combo: &str| -> String {
             if recording == Some(row) {
                 "Press keys…".to_string()
@@ -242,6 +337,21 @@ impl PrefsView {
         )));
         ivars.open_button
             .setTitle(&NSString::from_str(&title(ROW_OPEN_LATEST, &state.open_combo)));
+    }
+
+    /// Repaint the controls from the given snapshot: the row titles (the
+    /// recording row shows the prompt), the checkbox, the field values and
+    /// the field rows' visibility (with the window height refit). The
+    /// snapshot is kept for the internal title repaints.
+    /// Programmatic setters stay silent — `setState`/`setStringValue` fire
+    /// neither the button action nor the text-change delegate — so a push
+    /// never echoes back.
+    fn set_state(&self, state: &PrefsState) {
+        *self.ivars().state.borrow_mut() = Some(state.clone());
+        self.render_titles();
+        let state_guard = self.ivars().state.borrow();
+        let state = state_guard.as_ref().expect("just stored");
+        let ivars = self.ivars();
         ivars.checkbox.setState(if state.upload_enabled {
             NSControlStateValueOn
         } else {
@@ -483,6 +593,21 @@ pub(crate) fn build(
             project_field: project_field.expect("registry must define the project field"),
             proxy_field: proxy_field.expect("registry must define the proxy field"),
             field_rows,
+            recorder: RefCell::new(Recorder::idle()),
+            monitor: RefCell::new(None),
+            // The build arguments are the first snapshot; a row can start
+            // recording before the first controller push lands.
+            state: RefCell::new(Some(PrefsState {
+                capture_combo: capture_combo.to_string(),
+                capture_edit_combo: capture_edit_combo.to_string(),
+                capture_upload_combo: capture_upload_combo.to_string(),
+                open_combo: open_combo.to_string(),
+                recording_row: None,
+                upload_enabled: upload_provider.enabled,
+                token: upload_provider.token.clone(),
+                project: upload_provider.project.clone(),
+                proxy: upload_provider.proxy.clone(),
+            })),
             on_event: RefCell::new(Some(Box::new(on_event))),
         },
     );

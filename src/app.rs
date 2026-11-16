@@ -4,7 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 use std::sync::mpsc;
 
 use block2::RcBlock;
@@ -13,9 +12,8 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask, NSEventType,
-    NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSWindowDelegate,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSFontWeightSemibold, NSImage,
+    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSWindowDelegate,
 };
 use objc2_core_foundation::CGPoint;
 use objc2_foundation::{
@@ -28,7 +26,6 @@ use crate::config::Config;
 use crate::editor::session;
 use crate::editor::OpenShot;
 use crate::editor_window::EditorWindow;
-use crate::hotkey_recorder::{FeedOutcome, Recorder};
 use crate::hotkeys::{self, HotkeyAction, HotkeyRegistry};
 use crate::overlay::{Overlay, OverlayOutcome};
 use crate::prefs;
@@ -108,13 +105,6 @@ pub(crate) struct AppIvars {
     // Created lazily on the first editor-relevant capture; kept afterwards
     // so every shot reuses the same window (no second editor window).
     editor: RefCell<Option<EditorWindow>>,
-    // The hotkey recorder machine: which prefs row (if any) is recording
-    // a new combination. The rules live in `hotkey_recorder.rs`.
-    recorder: RefCell<Recorder>,
-    // Permanent local key-event monitor that serves the recorder while it
-    // records; installed once at startup.
-    #[allow(dead_code)]
-    monitor: RefCell<Option<Retained<AnyObject>>>,
     // Screen Recording state: whether the explanatory dialog is up (the
     // modal loop re-enters the tick, so hotkey handlers must not re-show
     // it) and whether the permission is currently granted.
@@ -437,8 +427,6 @@ impl AppController {
             overlay: RefCell::new(overlay),
             prefs: RefCell::new(None),
             editor: RefCell::new(None),
-            recorder: RefCell::new(Recorder::idle()),
-            monitor: RefCell::new(None),
             permission_dialog_visible: Cell::new(false),
             permission_granted: Cell::new(crate::permission::preflight_screen_capture()),
             checkout_label,
@@ -487,24 +475,6 @@ impl AppController {
                 Some(&NSApplicationDidChangeScreenParametersNotification),
                 None,
             );
-        }
-
-        // The key-event monitor serves the hotkey recorder; it passes every
-        // event through unless a prefs row is recording.
-        let weak = Weak::new(&*this);
-        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            let Some(controller) = weak.load() else {
-                return event.as_ptr();
-            };
-            controller.recorded_key_event(event)
-        });
-        match unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
-        } {
-            Some(monitor) => {
-                this.ivars().monitor.borrow_mut().replace(monitor);
-            }
-            None => crate::log!("prefs: cannot install the key event monitor"),
         }
 
         // MINISNAP_DEBUG_OPEN_EDITOR=<path>: open the editor on the shot
@@ -1107,86 +1077,9 @@ impl AppController {
         }
     }
 
-    /// Local key-event monitor callback. While a row records, the first
-    /// keydown fixes the new combination (the event is swallowed); a bare
-    /// Esc cancels. Everything passes through untouched when not recording.
-    /// NSEvent unpacking only: the recording rules live in the
-    /// `hotkey_recorder` machine.
-    fn recorded_key_event(&self, event: NonNull<NSEvent>) -> *mut NSEvent {
-        let pointer = event.as_ptr();
-        let event = unsafe { event.as_ref() };
-        if event.r#type() != NSEventType::KeyDown {
-            return pointer;
-        }
-        let mods = hotkeys::modifiers_from_flags(event.modifierFlags());
-        let keycode = event.keyCode();
-        // The borrow must end before the arms run: finishing a recording
-        // re-reads the machine for the row titles.
-        let outcome = self.ivars().recorder.borrow_mut().feed(mods, keycode);
-        match outcome {
-            FeedOutcome::Passthrough => pointer,
-            FeedOutcome::Swallowed => {
-                // A bare key or an unknown key code: not a combination.
-                crate::log!("prefs: key code {keycode:#04x} swallowed, still recording");
-                std::ptr::null_mut()
-            }
-            FeedOutcome::Cancelled => {
-                crate::log!("prefs: recording cancelled");
-                self.finish_recording(None);
-                std::ptr::null_mut()
-            }
-            FeedOutcome::Recorded { row, hotkey } => {
-                self.finish_recording(Some((row, hotkey)));
-                std::ptr::null_mut()
-            }
-        }
-    }
-
-    /// Apply (or cancel) a recorded combination: persist the config,
-    /// re-register the global hotkeys and refresh menu + row titles. The
-    /// recorder machine has already ended the recording; this applies the
-    /// result.
-    fn finish_recording(&self, recorded: Option<(isize, HotKey)>) {
-        if let Some((row, hotkey)) = recorded {
-            let mut config = self.ivars().config.borrow_mut();
-            match row {
-                prefs::ROW_CAPTURE => config.capture_hotkey = hotkey,
-                prefs::ROW_CAPTURE_EDIT => config.capture_edit_hotkey = hotkey,
-                prefs::ROW_CAPTURE_UPLOAD => config.capture_upload_hotkey = hotkey,
-                prefs::ROW_OPEN_LATEST => config.open_hotkey = hotkey,
-                _ => {}
-            }
-            if let Some(path) = Config::standard_path() {
-                if let Err(e) = config.save_to(&path) {
-                    crate::log!("prefs: cannot save config: {e}");
-                }
-            }
-            self.ivars()
-                .hotkeys
-                .borrow_mut()
-                .apply(
-                    config.capture_hotkey,
-                    config.capture_edit_hotkey,
-                    config.capture_upload_hotkey,
-                    config.open_hotkey,
-                );
-            Self::apply_menu_hotkey(&self.ivars().capture_item, &config.capture_hotkey);
-            Self::apply_menu_hotkey(&self.ivars().capture_edit_item, &config.capture_edit_hotkey);
-            Self::apply_menu_hotkey(
-                &self.ivars().capture_upload_item,
-                &config.capture_upload_hotkey,
-            );
-            Self::apply_menu_hotkey(&self.ivars().open_latest_item, &config.open_hotkey);
-            crate::log!(
-                "prefs: hotkeys applied: capture={} open={}",
-                config.capture_hotkey, config.open_hotkey
-            );
-        }
-        self.push_prefs_state();
-    }
-
-    /// Push the current config (and the recorder's row, if any) into the
-    /// preferences window as one state snapshot.
+    /// Push the current config into the preferences window as one state
+    /// snapshot (the recording row lives in the window; the prompt paints
+    /// from its own recorder).
     fn push_prefs_state(&self) {
         let prefs_guard = self.ivars().prefs.borrow();
         let Some(prefs_window) = prefs_guard.as_ref() else {
@@ -1204,7 +1097,7 @@ impl AppController {
                 config.capture_upload_hotkey.key,
             ),
             open_combo: hotkeys::render_combo(config.open_hotkey.mods, config.open_hotkey.key),
-            recording_row: self.ivars().recorder.borrow().recording_row(),
+            recording_row: None,
             upload_enabled: config.upload.artifacts.enabled,
             token: config.upload.artifacts.token.clone(),
             project: config.upload.artifacts.project.clone(),
@@ -1217,12 +1110,51 @@ impl AppController {
     /// handlers the controls used to drive directly, now on the event seam.
     fn handle_prefs_event(&self, event: prefs::PrefsEvent) {
         match event {
-            prefs::PrefsEvent::RowClicked(tag) => {
-                let started = self.ivars().recorder.borrow_mut().begin(tag);
-                if started {
-                    self.push_prefs_state();
+            // The recording itself lives in the window (the machine and its
+            // key monitor); the click only informs the controller.
+            prefs::PrefsEvent::RowClicked(_) => {}
+            // A row recorded a combination: persist the config, re-register
+            // the global hotkeys and refresh the menu items + row titles.
+            // The recorder machine has already ended the recording.
+            prefs::PrefsEvent::CombinationRecorded { row, hotkey } => {
+                let mut config = self.ivars().config.borrow_mut();
+                match row {
+                    prefs::ROW_CAPTURE => config.capture_hotkey = hotkey,
+                    prefs::ROW_CAPTURE_EDIT => config.capture_edit_hotkey = hotkey,
+                    prefs::ROW_CAPTURE_UPLOAD => config.capture_upload_hotkey = hotkey,
+                    prefs::ROW_OPEN_LATEST => config.open_hotkey = hotkey,
+                    _ => {}
                 }
+                if let Some(path) = Config::standard_path() {
+                    if let Err(e) = config.save_to(&path) {
+                        crate::log!("prefs: cannot save config: {e}");
+                    }
+                }
+                self.ivars()
+                    .hotkeys
+                    .borrow_mut()
+                    .apply(
+                        config.capture_hotkey,
+                        config.capture_edit_hotkey,
+                        config.capture_upload_hotkey,
+                        config.open_hotkey,
+                    );
+                Self::apply_menu_hotkey(&self.ivars().capture_item, &config.capture_hotkey);
+                Self::apply_menu_hotkey(&self.ivars().capture_edit_item, &config.capture_edit_hotkey);
+                Self::apply_menu_hotkey(
+                    &self.ivars().capture_upload_item,
+                    &config.capture_upload_hotkey,
+                );
+                Self::apply_menu_hotkey(&self.ivars().open_latest_item, &config.open_hotkey);
+                crate::log!(
+                    "prefs: hotkeys applied: capture={} open={}",
+                    config.capture_hotkey, config.open_hotkey
+                );
+                self.push_prefs_state();
             }
+            // The window already put the previous combination back into the
+            // row; nothing to persist.
+            prefs::PrefsEvent::RecordingCancelled(_) => {}
             // The upload-section checkbox flipped: persist the enabled
             // state right away and repaint (the fields' visibility rides
             // in the state).
@@ -1263,10 +1195,6 @@ impl AppController {
                     }
                 }
             }
-            // The recorder's outcomes reach this handler once the machine
-            // and its key monitor move into the window.
-            prefs::PrefsEvent::CombinationRecorded { .. } => {}
-            prefs::PrefsEvent::RecordingCancelled(_) => {}
         }
     }
 
