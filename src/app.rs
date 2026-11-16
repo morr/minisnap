@@ -83,7 +83,7 @@ pub(crate) enum MainJob {
     Agent(crate::agent_server::MainJobAgent),
 }
 
-pub(crate) struct AppIvars {
+struct AppIvars {
     // NSStatusBar keeps only a weak reference to its items; holding the
     // retained copy here keeps the tray icon alive for the process lifetime.
     #[allow(dead_code)]
@@ -120,7 +120,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = AppIvars]
-    pub(crate) struct AppController;
+    struct AppController;
 
     unsafe impl NSObjectProtocol for AppController {}
 
@@ -1133,16 +1133,15 @@ impl AppController {
                     prefs::ROW_OPEN_LATEST => config.open_hotkey = hotkey,
                     _ => {}
                 }
-                if let Some(path) = Config::standard_path() {
-                    if let Err(e) = config.save_to(&path) {
-                        crate::log!("prefs: cannot save config: {e}");
-                    }
-                }
+                Self::save_config(&config);
                 self.apply_hotkeys(&config);
                 crate::log!(
                     "prefs: hotkeys applied: capture={} open={}",
                     config.capture_hotkey, config.open_hotkey
                 );
+                // The guard must end here: `push_prefs_state` re-reads the
+                // config through its own shared borrow.
+                drop(config);
                 self.push_prefs_state();
             }
             // The window already put the previous combination back into the
@@ -1154,11 +1153,7 @@ impl AppController {
             prefs::PrefsEvent::ProviderToggled(enabled) => {
                 let mut config = self.ivars().config.borrow_mut();
                 config.upload.artifacts.enabled = enabled;
-                if let Some(path) = Config::standard_path() {
-                    if let Err(e) = config.save_to(&path) {
-                        crate::log!("prefs: cannot save config: {e}");
-                    }
-                }
+                Self::save_config(&config);
                 crate::log!("prefs: upload provider enabled={enabled}");
             }
             // The upload-section text fields changed (every keystroke):
@@ -1178,12 +1173,18 @@ impl AppController {
                 artifacts.project = project;
                 artifacts.proxy = proxy;
                 if changed {
-                    if let Some(path) = Config::standard_path() {
-                        if let Err(e) = config.save_to(&path) {
-                            crate::log!("prefs: cannot save config: {e}");
-                        }
-                    }
+                    Self::save_config(&config);
                 }
+            }
+        }
+    }
+
+    /// Write the config to its standard path; a write failure is a log
+    /// line. Every prefs handler that changed something ends with this.
+    fn save_config(config: &Config) {
+        if let Some(path) = Config::standard_path() {
+            if let Err(e) = config.save_to(&path) {
+                crate::log!("prefs: cannot save config: {e}");
             }
         }
     }
