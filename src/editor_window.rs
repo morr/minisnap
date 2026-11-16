@@ -754,6 +754,10 @@ impl EditorView {
         if self.ivars().machine.borrow_mut().drag_to(self.pixel_point(event)) {
             self.layout_frame_chrome();
             self.redraw();
+            // A frame drag moved the handles: their cursor zones follow.
+            if self.ivars().machine.borrow().frame_active() {
+                self.invalidate_cursor_rects();
+            }
         }
     }
 
@@ -1727,6 +1731,7 @@ impl EditorView {
         *ivars.frame_ok.borrow_mut() = Some(ok);
         self.layout_frame_chrome();
         self.redraw();
+        self.invalidate_cursor_rects();
     }
 
     /// Position the frame mode's size label and OK button along the frame's
@@ -1799,6 +1804,7 @@ impl EditorView {
         }
         ivars.tool.set(None);
         self.redraw();
+        self.invalidate_cursor_rects();
         self.refit_window();
     }
 
@@ -1814,6 +1820,17 @@ impl EditorView {
         if self.ivars().machine.borrow_mut().end_frame() {
             self.remove_frame_chrome();
             self.redraw();
+            self.invalidate_cursor_rects();
+        }
+    }
+
+    /// Re-register the canvas cursor rects: the frame's handle zones live
+    /// in `resetCursorRects`, and AppKit rebuilds those only when the
+    /// window changes key status or the view tree changes — every other
+    /// frame move (enter, drag, exit) must ask for the rebuild itself.
+    fn invalidate_cursor_rects(&self) {
+        if let Some(window) = self.window() {
+            window.invalidateCursorRectsForView(self);
         }
     }
 
