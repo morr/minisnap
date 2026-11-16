@@ -774,50 +774,46 @@ impl EditorView {
             .as_ref()
             .map(|shot| shot.doc.next_element_id())
             .unwrap_or(0);
-        let Some(outcome) = ivars.machine.borrow_mut().up(point, next_id) else {
+        let Some(mut outcome) = ivars.machine.borrow_mut().up(point, next_id) else {
             return;
         };
         self.layout_frame_chrome();
-        if let Some(cmd) = outcome.command {
+        let applied = outcome.command.is_some();
+        // A completed draw uses up the one-shot tool (a click below the
+        // drag threshold produces no element and keeps the tool picked) —
+        // the plan's drop_tool, from the entry.
+        if let Some(cmd) = outcome.command.take() {
             let drawn = matches!(cmd, Command::AddElement(_));
-            let result = ivars
-                .shot
-                .borrow_mut()
-                .as_mut()
-                .map(|shot| shot.apply(cmd));
-            if let Some(Err(err)) = result {
+            if let Err(err) =
+                self.apply_and_sync(move |shot| shot.apply(cmd).map(|()| true), drawn)
+            {
                 crate::log!("editor: failed to apply the drag command: {err}");
-            }
-            // A completed draw uses up the one-shot tool (a click below the
-            // drag threshold produces no element and keeps the tool picked).
-            if drawn {
-                ivars.tool.set(None);
             }
         }
         match outcome.signal {
             // begin_text_edit ends in a redraw of its own.
             Some(Signal::BeginText(target)) => self.begin_text_edit(target),
-            // Only mouse-down produces the window-drag signal.
-            Some(Signal::DragWindow) | None => self.redraw(),
+            // Only mouse-down produces the window-drag signal; an applied
+            // command already synced through the entry.
+            Some(Signal::DragWindow) | None => {
+                if !applied {
+                    self.redraw();
+                }
+            }
         }
     }
 
     /// Delete the selected element, if any.
     fn delete_selected(&self) {
-        let ivars = self.ivars();
-        let Some(id) = ivars.selection.get() else {
+        let Some(id) = self.ivars().selection.get() else {
             return;
         };
-        let result = ivars
-            .shot
-            .borrow_mut()
-            .as_mut()
-            .map(|shot| shot.apply(Command::DeleteElement(id)));
-        if let Some(Err(err)) = result {
+        if let Err(err) = self.apply_and_sync(
+            move |shot| shot.apply(Command::DeleteElement(id)).map(|()| true),
+            false,
+        ) {
             crate::log!("editor: failed to delete the element: {err}");
         }
-        ivars.selection.set(None);
-        self.redraw();
     }
 
     /// Whether a keystroke should open the selected text element's edit:
@@ -1853,18 +1849,15 @@ impl EditorView {
             self.redraw();
             return;
         };
-        let result = ivars
-            .shot
-            .borrow_mut()
-            .as_mut()
-            .map(|shot| shot.apply(cmd));
-        if let Some(Err(err)) = result {
+        // The frame tool is one-shot as well: the commit returns to
+        // viewing mode before the entry pushes the toolbar state.
+        ivars.tool.set(None);
+        if let Err(err) = self.apply_and_sync(move |shot| shot.apply(cmd).map(|()| true), false) {
             crate::log!("editor: failed to apply the frame: {err}");
         }
-        ivars.tool.set(None);
-        self.redraw();
+        // The frame's handle cursor zones must re-register; the entry's
+        // refit-or-redraw does not do that.
         self.invalidate_cursor_rects();
-        self.refit_window();
     }
 
     /// Cancel the frame mode (Esc): drop the frame, deselect the tool.
