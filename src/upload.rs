@@ -10,7 +10,7 @@
 use std::fs;
 use std::iter;
 use std::path::Path;
-use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 
 use block2::RcBlock;
 use objc2::{msg_send, ClassType, Message};
@@ -20,7 +20,6 @@ use objc2_foundation::{
     NSNumber, NSURL, NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSString,
 };
 
-use crate::app::MainJob;
 use crate::config::{ArtifactsProviderConfig, Config};
 
 /// Longest server-side image name — the server rule is
@@ -33,11 +32,16 @@ const LOCAL_PREFIX: &str = "MiniSnap_";
 /// Server-side name prefix.
 const NAME_PREFIX: &str = "shot-";
 
+/// The one-shot outcome report of an upload: success carries the public
+/// URL, failure a readable message. It fires exactly once, at the end of
+/// the attempt chain, from the session's background queue — hence `Send`.
+pub(crate) type UploadDone = Box<dyn FnOnce(Result<String, String>) + Send>;
+
 /// One upload destination. Implementations send the request off the main
-/// thread and report the outcome as a `MainJob::UploadFinished` job on
-/// `jobs` — the tick pumps it back onto the main thread.
+/// thread and report the outcome exactly once through `on_done`; turning
+/// that outcome into app work is the caller's business.
 pub(crate) trait UploadBackend {
-    fn upload(&self, png: Vec<u8>, name: &str, jobs: Sender<MainJob>);
+    fn upload(&self, png: Vec<u8>, name: &str, on_done: UploadDone);
 }
 
 /// The proxy scheme of a [`ProxySettings`] value.
@@ -129,7 +133,7 @@ impl ArtifactsBackend {
 }
 
 impl UploadBackend for ArtifactsBackend {
-    fn upload(&self, png: Vec<u8>, name: &str, jobs: Sender<MainJob>) {
+    fn upload(&self, png: Vec<u8>, name: &str, on_done: UploadDone) {
         let names: Vec<String> = iter::once(name.to_string())
             .chain(retry_names(name))
             .collect();
@@ -144,7 +148,7 @@ impl UploadBackend for ArtifactsBackend {
         let session = unsafe {
             NSURLSession::sessionWithConfiguration_delegate_delegateQueue(&config, None, None)
         };
-        upload_attempt(&session, &data, self, names, jobs);
+        upload_attempt(&session, &data, self, names, on_done);
     }
 }
 
@@ -199,26 +203,27 @@ fn apply_proxy(config: &NSURLSessionConfiguration, settings: &ProxySettings) {
 /// One PUT attempt with `names[0]`; on 409 the rest of the names are
 /// retried by a fresh attempt. The completion block captures the session
 /// and the body, so they outlive this call while the task is in flight.
+/// The report callback rides along the whole chain, wrapped in a cell:
+/// a block must stay a plain callable (`Fn`) while the report is one-shot,
+/// so each branch takes the callback out of the cell — a terminal branch
+/// fires it, the 409 branch hands it to the next attempt.
 fn upload_attempt(
     session: &NSURLSession,
     data: &NSData,
     backend: &ArtifactsBackend,
     names: Vec<String>,
-    jobs: Sender<MainJob>,
+    on_done: UploadDone,
 ) {
+    let on_done = Mutex::new(Some(on_done));
     let Some(name) = names.first() else {
-        let _ = jobs.send(MainJob::UploadFinished {
-            result: Err("upload: every name attempt is taken".to_string()),
-        });
+        report(&on_done, Err("upload: every name attempt is taken".to_string()));
         return;
     };
     let rest = names[1..].to_vec();
 
     let url_string = format!("{}/api/images/{name}", backend.base_url.trim_end_matches('/'));
     let Some(url) = NSURL::URLWithString(&NSString::from_str(&url_string)) else {
-        let _ = jobs.send(MainJob::UploadFinished {
-            result: Err(format!("upload: bad server url {url_string:?}")),
-        });
+        report(&on_done, Err(format!("upload: bad server url {url_string:?}")));
         return;
     };
     let request = NSMutableURLRequest::requestWithURL(&url);
@@ -241,7 +246,6 @@ fn upload_attempt(
 
     let retained_session = session.retain();
     let retained_data = data.retain();
-    let jobs = jobs.clone();
     let base_url = backend.base_url.clone();
     let token = backend.token.clone();
     let project = backend.project.clone();
@@ -252,33 +256,30 @@ fn upload_attempt(
               error: *mut NSError|
               -> () {
             match unsafe { classify_reply(body, response, error) } {
-                UploadReply::Created(url) => {
-                    let _ = jobs.send(MainJob::UploadFinished { result: Ok(url) });
-                }
+                UploadReply::Created(url) => report(&on_done, Ok(url)),
                 UploadReply::Conflict => {
                     if rest.is_empty() {
-                        let _ = jobs.send(MainJob::UploadFinished {
-                            result: Err("upload: every name attempt is taken".to_string()),
-                        });
+                        report(&on_done, Err("upload: every name attempt is taken".to_string()));
                     } else {
-                        let cfg = ArtifactsBackend {
-                            base_url: base_url.clone(),
-                            token: token.clone(),
-                            project: project.clone(),
-                            proxy: proxy.clone(),
-                        };
-                        upload_attempt(
-                            &retained_session,
-                            &retained_data,
-                            &cfg,
-                            rest.clone(),
-                            jobs.clone(),
-                        );
+                        let next = on_done.lock().unwrap().take();
+                        if let Some(on_done) = next {
+                            let cfg = ArtifactsBackend {
+                                base_url: base_url.clone(),
+                                token: token.clone(),
+                                project: project.clone(),
+                                proxy: proxy.clone(),
+                            };
+                            upload_attempt(
+                                &retained_session,
+                                &retained_data,
+                                &cfg,
+                                rest.clone(),
+                                on_done,
+                            );
+                        }
                     }
                 }
-                UploadReply::Failed(message) => {
-                    let _ = jobs.send(MainJob::UploadFinished { result: Err(message) });
-                }
+                UploadReply::Failed(message) => report(&on_done, Err(message)),
             }
         },
     );
@@ -286,6 +287,16 @@ fn upload_attempt(
         session.uploadTaskWithRequest_fromData_completionHandler(&request, Some(data), &handler)
     };
     task.resume();
+}
+
+/// Fire the chain's report callback, taking it out of the cell first. An
+/// already-empty cell (a report was delivered) stays silent; the callback
+/// runs outside the lock, so a panic in it cannot poison the mutex.
+fn report(on_done: &Mutex<Option<UploadDone>>, result: Result<String, String>) {
+    let callback = on_done.lock().unwrap().take();
+    if let Some(callback) = callback {
+        callback(result);
+    }
 }
 
 /// Classify the raw URLSession completion parameters via [`parse_reply`].
@@ -433,19 +444,19 @@ pub(crate) fn build_backend(config: &Config) -> Option<Box<dyn UploadBackend>> {
 
 /// Upload a saved shot file through `backend`: read the PNG, derive the
 /// server name from the file stem and hand the request off. Only local
-/// failures come back as `Err`; the backend reports its own outcome
-/// through `jobs`.
+/// failures come back as `Err` (the callback stays uncalled); the backend
+/// reports its own outcome through `on_done`.
 pub(crate) fn upload_file(
     backend: &dyn UploadBackend,
     path: &Path,
-    jobs: Sender<MainJob>,
+    on_done: UploadDone,
 ) -> Result<(), String> {
     let png = fs::read(path).map_err(|e| format!("upload: cannot read {}: {e}", path.display()))?;
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .ok_or_else(|| format!("upload: {} has no file name", path.display()))?;
-    backend.upload(png, &upload_name(&stem), jobs);
+    backend.upload(png, &upload_name(&stem), on_done);
     Ok(())
 }
 
@@ -702,5 +713,62 @@ mod tests {
                 assert!(value.is_some(), "{text}: missing proxy key {key}");
             }
         }
+    }
+
+    /// A backend that reports the canned outcome through the callback —
+    /// the shape of a real backend's completion block, minus the network.
+    struct FakeBackend {
+        outcome: Result<String, String>,
+    }
+
+    impl UploadBackend for FakeBackend {
+        fn upload(&self, _png: Vec<u8>, _name: &str, on_done: UploadDone) {
+            on_done(self.outcome.clone());
+        }
+    }
+
+    /// A readable temp shot file for `upload_file`; the caller removes it.
+    fn temp_shot(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "minisnap-upload-callback-{}-{tag}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"png bytes").expect("temp shot file written");
+        path
+    }
+
+    #[test]
+    fn upload_file_reports_through_the_callback_exactly_once() {
+        for outcome in [
+            Ok("https://artifacts.example/i/x.png".to_string()),
+            Err("upload failed: refused".to_string()),
+            Err("upload: every name attempt is taken".to_string()),
+        ] {
+            let path = temp_shot("once");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let backend = FakeBackend { outcome: outcome.clone() };
+            upload_file(&backend, &path, Box::new(move |result| {
+                tx.send(result).expect("the callback channel is alive");
+            }))
+            .expect("the shot file reads");
+            assert_eq!(rx.try_recv().ok().as_ref(), Some(&outcome));
+            assert!(rx.try_recv().is_err(), "the callback fired exactly once");
+            std::fs::remove_file(&path).expect("temp shot file removed");
+        }
+    }
+
+    #[test]
+    fn a_local_read_failure_skips_the_callback() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let backend = FakeBackend {
+            outcome: Ok("https://artifacts.example/i/x.png".to_string()),
+        };
+        let missing = std::env::temp_dir().join("minisnap-upload-callback-missing.png");
+        let _ = std::fs::remove_file(&missing);
+        let reported = upload_file(&backend, &missing, Box::new(move |result| {
+            tx.send(result).expect("the callback channel is alive");
+        }));
+        assert!(reported.is_err(), "the read failure comes back as Err");
+        assert!(rx.try_recv().is_err(), "the callback never fires");
     }
 }

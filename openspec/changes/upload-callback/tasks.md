@@ -2,7 +2,7 @@
 
 ## 1. Новый доклад трейта
 
-- [ ] 1.1 Заменить в `src/upload.rs` параметр `jobs: Sender<MainJob>` на `on_done: Box<dyn FnOnce(Result<String, String>) + Send>` (трейт, `upload_file`, `ArtifactsBackend`); убрать `use crate::app::MainJob`. Колбэк вызывается один раз в конце цепочки попыток. Проверка: `cargo build`; юнит-тест на фейковом бэкенде — колбэк вызывается ровно один раз для каждого исхода (успех/сбой/исчерпание имён).
+- [x] 1.1 Заменить в `src/upload.rs` параметр `jobs: Sender<MainJob>` на `on_done: Box<dyn FnOnce(Result<String, String>) + Send>` (трейт, `upload_file`, `ArtifactsBackend`); убрать `use crate::app::MainJob`. Колбэк вызывается один раз в конце цепочки попыток. Проверка: `cargo build`; юнит-тест на фейковом бэкенде — колбэк вызывается ровно один раз для каждого исхода (успех/сбой/исчерпание имён).
 - [ ] 1.2 В `app.rs::start_upload` обернуть доклад: колбэк отправляет `MainJob::UploadFinished` в канал задач; локальный сбой чтения файла откатывает состояние кнопки как сегодня. Проверка: `cargo build`; `grep` по `upload.rs` не находит упоминаний `app::`.
 
 ## 2. Интеграционная проверка и документация
