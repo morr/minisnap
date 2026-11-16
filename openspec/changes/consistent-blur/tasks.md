@@ -20,7 +20,7 @@
   `draw_elements` → `draw_element`; `render_composite` создаёт локальный кеш на вызов.
   Проверка: юнит-тест — повторный запрос с той же базой не пересобирает мозаику, смена
   базы пересобирает; `cargo test`.
-- [ ] 2.2 `EditorView` — ivar с кешем, `draw` передаёт его в `draw_elements`; поправить
+- [x] 2.2 `EditorView` — ivar с кешем, `draw` передаёт его в `draw_elements`; поправить
   прямой вызов `draw_elements` в тестах (`text.rs`). Проверка: `cargo build` чистый,
   `cargo test` зелёный.
 

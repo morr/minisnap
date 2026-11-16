@@ -151,6 +151,9 @@ struct EditorIvars {
     /// The editor's interaction state machine: the in-flight drag, the
     /// two-phase callout and the crop/resize frame.
     machine: RefCell<DragMachine>,
+    /// The frame-anchored blur mosaic cache: survives redraws, rebuilds
+    /// once per base change (crop/resize/undo rebuild the doc's base).
+    blur_cache: RefCell<render::BlurCache>,
     /// The open field editor (text/callout input), if any.
     text_editor: RefCell<Option<Retained<NSTextField>>>,
     /// What the open field editor will commit.
@@ -209,6 +212,7 @@ define_class!(
                 color: Cell::new(COLOR_PRESETS[0]),
                 stroke_width: Cell::new(DEFAULT_STROKE_WIDTH),
                 machine: RefCell::new(DragMachine::new()),
+                blur_cache: RefCell::new(render::BlurCache::default()),
                 text_editor: RefCell::new(None),
                 text_target: Cell::new(None),
                 text_size: Cell::new(DEFAULT_TEXT_SIZE_PX),
@@ -554,7 +558,7 @@ impl EditorView {
             shot.doc.elements(),
             Size::new(iw as f64, ih as f64),
         );
-        render::draw_elements(&cg, base, &mut render::BlurCache::default(), ih as f64, &list);
+        render::draw_elements(&cg, base, &mut ivars.blur_cache.borrow_mut(), ih as f64, &list);
         drop(machine);
         CGContext::restore_g_state(Some(&cg));
 
