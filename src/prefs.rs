@@ -4,22 +4,25 @@
 //! The window is created once and kept by the app controller; reopening
 //! from the menu just brings the existing one to the front. The seam is
 //! the toolbar's: the controller pushes a `PrefsState` snapshot in
-//! (`set_state`) and never pokes at the individual controls.
+//! (`set_state`) and receives everything the user does as `PrefsEvent`s
+//! through the single callback — it never pokes at the individual controls.
+
+use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::{sel, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSControlStateValueOff,
-    NSControlStateValueOn, NSLayoutAttribute, NSLayoutConstraintOrientation, NSStackView,
-    NSStackViewDistribution, NSTextField, NSUserInterfaceLayoutOrientation, NSWindow,
-    NSWindowStyleMask,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSStackView, NSStackViewDistribution, NSTextField,
+    NSTextFieldDelegate, NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSString, NSNotification};
 
-use crate::app::AppController;
 use crate::config::ArtifactsProviderConfig;
+use global_hotkey::hotkey::HotKey;
 
 /// Sender tags telling the recorder which hotkey a row edits.
 pub const ROW_CAPTURE: isize = 0;
@@ -100,10 +103,36 @@ pub struct PrefsState {
     pub proxy: String,
 }
 
-/// Owned pieces of the preferences window. The controls are private: the
-/// outside repaints through `set_state` and reads nothing else.
-pub struct PrefsWindow {
-    pub window: Retained<NSWindow>,
+/// Everything the user did to the preferences window, reported to the
+/// controller through the single callback.
+pub enum PrefsEvent {
+    /// A recorder row button was clicked; the recording starts in the
+    /// window (the machine and its key monitor live here).
+    RowClicked(isize),
+    /// A row's recording fixed a combination; the recording is over.
+    CombinationRecorded { row: isize, hotkey: HotKey },
+    /// A row's recording was cancelled with a bare Esc; the previous
+    /// combination stays.
+    RecordingCancelled(isize),
+    /// The upload-section checkbox flipped to `enabled`.
+    ProviderToggled(bool),
+    /// The upload-section text fields changed (every keystroke), carrying
+    /// their current values.
+    FieldsChanged {
+        token: String,
+        project: String,
+        proxy: String,
+    },
+}
+
+/// The controller-side sink for preference events.
+type OnEvent = Box<dyn Fn(PrefsEvent)>;
+
+/// Ivars of the preferences content view: the controls it owns plus the
+/// event sink.
+struct PrefsViewIvars {
+    /// The root vertical stack; the section rows are arranged here.
+    stack: Retained<NSStackView>,
     /// "Capture Frozen Area" combo button (tag `ROW_CAPTURE`).
     capture_button: Retained<NSButton>,
     /// "Capture and Edit" combo button (tag `ROW_CAPTURE_EDIT`).
@@ -112,15 +141,6 @@ pub struct PrefsWindow {
     capture_upload_button: Retained<NSButton>,
     /// "Open Latest Image" combo button (tag `ROW_OPEN_LATEST`).
     open_button: Retained<NSButton>,
-    /// The upload section (one row per registry provider).
-    upload: UploadSectionUi,
-    /// The root vertical stack; the section rows are arranged here.
-    stack: Retained<NSStackView>,
-}
-
-/// The upload section controls: the provider checkbox plus its fields,
-/// visible only while the checkbox is on.
-struct UploadSectionUi {
     /// The enable checkbox (switch) of the provider row.
     checkbox: Retained<NSButton>,
     token_field: Retained<NSTextField>,
@@ -128,6 +148,148 @@ struct UploadSectionUi {
     proxy_field: Retained<NSTextField>,
     /// The field rows; arranged subviews of the stack only while visible.
     field_rows: Vec<Retained<NSStackView>>,
+    /// The sink for everything the user does to the window.
+    on_event: RefCell<Option<OnEvent>>,
+}
+
+define_class!(
+    /// The content view of the preferences window: owns every control and
+    /// the event sink. The row buttons and the checkbox act on the view
+    /// itself; the view reports what they mean as `PrefsEvent`s.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PrefsViewIvars]
+    struct PrefsView;
+
+    unsafe impl NSObjectProtocol for PrefsView {}
+
+    impl PrefsView {
+        #[unsafe(method(rowClicked:))]
+        fn __row_clicked(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            // SAFETY: the sender is the clicked NSButton; `tag` is the
+            // NSView accessor we stamped on the button when building.
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            self.emit(PrefsEvent::RowClicked(tag));
+        }
+
+        #[unsafe(method(providerToggled:))]
+        fn __provider_toggled(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else { return };
+            // SAFETY: the sender is the section's switch NSButton.
+            let state: isize = unsafe { msg_send![sender, state] };
+            self.emit(PrefsEvent::ProviderToggled(state == NSControlStateValueOn));
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for PrefsView {
+        /// This view is the delegate of the upload-section fields only, so
+        /// any text change here is a token/project edit; the values ride
+        /// the event, the controller decides what saving means.
+        #[unsafe(method(controlTextDidChange:))]
+        fn __control_text_did_change(&self, _notification: &NSNotification) {
+            self.emit(PrefsEvent::FieldsChanged {
+                token: self.ivars().token_field.stringValue().to_string(),
+                project: self.ivars().project_field.stringValue().to_string(),
+                proxy: self.ivars().proxy_field.stringValue().to_string(),
+            });
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for PrefsView {}
+);
+
+impl PrefsView {
+    /// Assemble the view over the already-built controls.
+    fn with_controls(mtm: MainThreadMarker, ivars: PrefsViewIvars) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ivars);
+        // SAFETY: `init` on NSView lands on `initWithFrame:` with a zero
+        // rect; the frame follows the window once the view is its content.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn emit(&self, event: PrefsEvent) {
+        if let Some(on_event) = self.ivars().on_event.borrow().as_ref() {
+            on_event(event);
+        }
+    }
+
+    /// Repaint the controls from the given snapshot: the row titles (the
+    /// recording row shows the prompt), the checkbox, the field values and
+    /// the field rows' visibility (with the window height refit).
+    /// Programmatic setters stay silent — `setState`/`setStringValue` fire
+    /// neither the button action nor the text-change delegate — so a push
+    /// never echoes back.
+    fn set_state(&self, state: &PrefsState) {
+        let recording = state.recording_row;
+        let title = |row: isize, combo: &str| -> String {
+            if recording == Some(row) {
+                "Press keys…".to_string()
+            } else {
+                combo.to_string()
+            }
+        };
+        let ivars = self.ivars();
+        ivars.capture_button
+            .setTitle(&NSString::from_str(&title(ROW_CAPTURE, &state.capture_combo)));
+        ivars.capture_edit_button.setTitle(&NSString::from_str(&title(
+            ROW_CAPTURE_EDIT,
+            &state.capture_edit_combo,
+        )));
+        ivars.capture_upload_button.setTitle(&NSString::from_str(&title(
+            ROW_CAPTURE_UPLOAD,
+            &state.capture_upload_combo,
+        )));
+        ivars.open_button
+            .setTitle(&NSString::from_str(&title(ROW_OPEN_LATEST, &state.open_combo)));
+        ivars.checkbox.setState(if state.upload_enabled {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        ivars.token_field.setStringValue(&NSString::from_str(&state.token));
+        ivars.project_field.setStringValue(&NSString::from_str(&state.project));
+        ivars.proxy_field.setStringValue(&NSString::from_str(&state.proxy));
+        self.set_provider_fields_visible(state.upload_enabled);
+    }
+
+    /// Reveal or hide the provider field rows and refit the window height.
+    fn set_provider_fields_visible(&self, visible: bool) {
+        let ivars = self.ivars();
+        for field_row in &ivars.field_rows {
+            if visible {
+                // SAFETY: plain view accessor on the section's own rows.
+                if unsafe { field_row.superview() }.is_none() {
+                    // Field rows come after the checkbox row; because they
+                    // are the last section rows, appending keeps the order.
+                    ivars.stack.addArrangedSubview(field_row);
+                }
+            } else {
+                ivars.stack.removeArrangedSubview(field_row);
+                // SAFETY: plain view surgery on the section's own rows.
+                unsafe { field_row.removeFromSuperview() };
+            }
+        }
+        let count = usize::from(visible) * ivars.field_rows.len();
+        if let Some(window) = self.window() {
+            window.setContentSize(CGSize::new(CONTENT_WIDTH, content_height(count)));
+        }
+    }
+}
+
+/// Owned pieces of the preferences window. The view behind the window owns
+/// the controls; the outside repaints through `set_state` and reads
+/// nothing else.
+pub struct PrefsWindow {
+    pub window: Retained<NSWindow>,
+    view: Retained<PrefsView>,
+}
+
+impl PrefsWindow {
+    /// Repaint the window from the given snapshot.
+    pub fn set_state(&self, state: &PrefsState) {
+        self.view.set_state(state);
+    }
 }
 
 /// Window-side content height for the given number of visible field rows.
@@ -205,90 +367,11 @@ fn field_row(
     (row, field)
 }
 
-impl PrefsWindow {
-    /// Repaint the window from the given snapshot: the row titles (the
-    /// recording row shows the prompt), the checkbox, the field values and
-    /// the field rows' visibility (with the window height refit).
-    /// Programmatic setters stay silent — `setState`/`setStringValue` fire
-    /// neither the button action nor the text-change delegate — so a push
-    /// never echoes back.
-    pub fn set_state(&self, state: &PrefsState) {
-        let recording = state.recording_row;
-        let title = |row: isize, combo: &str| -> String {
-            if recording == Some(row) {
-                "Press keys…".to_string()
-            } else {
-                combo.to_string()
-            }
-        };
-        self.capture_button
-            .setTitle(&NSString::from_str(&title(ROW_CAPTURE, &state.capture_combo)));
-        self.capture_edit_button.setTitle(&NSString::from_str(&title(
-            ROW_CAPTURE_EDIT,
-            &state.capture_edit_combo,
-        )));
-        self.capture_upload_button.setTitle(&NSString::from_str(&title(
-            ROW_CAPTURE_UPLOAD,
-            &state.capture_upload_combo,
-        )));
-        self.open_button
-            .setTitle(&NSString::from_str(&title(ROW_OPEN_LATEST, &state.open_combo)));
-        self.upload.checkbox.setState(if state.upload_enabled {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
-        self.upload
-            .token_field
-            .setStringValue(&NSString::from_str(&state.token));
-        self.upload
-            .project_field
-            .setStringValue(&NSString::from_str(&state.project));
-        self.upload
-            .proxy_field
-            .setStringValue(&NSString::from_str(&state.proxy));
-        self.set_provider_fields_visible(state.upload_enabled);
-    }
-
-    /// The current upload-field values. Transitional: the section reports
-    /// its edits through events once it moves behind the seam (until then
-    /// the controller reads the values through here).
-    pub fn field_values(&self) -> (String, String, String) {
-        (
-            self.upload.token_field.stringValue().to_string(),
-            self.upload.project_field.stringValue().to_string(),
-            self.upload.proxy_field.stringValue().to_string(),
-        )
-    }
-
-    /// Reveal or hide the provider field rows and refit the window height.
-    fn set_provider_fields_visible(&self, visible: bool) {
-        for field_row in &self.upload.field_rows {
-            if visible {
-                // SAFETY: plain view accessor on the section's own rows.
-                if unsafe { field_row.superview() }.is_none() {
-                    // Field rows come after the checkbox row; because they
-                    // are the last section rows, appending keeps the order.
-                    self.stack.addArrangedSubview(field_row);
-                }
-            } else {
-                self.stack.removeArrangedSubview(field_row);
-                // SAFETY: plain view surgery on the section's own rows.
-                unsafe { field_row.removeFromSuperview() };
-            }
-        }
-        let count = usize::from(visible) * self.upload.field_rows.len();
-        self.window
-            .setContentSize(CGSize::new(CONTENT_WIDTH, content_height(count)));
-    }
-}
-
 /// Build the preferences window with the given rendered combinations and
-/// the upload section values. The row buttons and the checkbox act on the
-/// controller (transitional wiring: the window reports through its own
-/// events once the section moves behind the seam); the controller is also
-/// the text-change delegate of the fields.
-/// The window title carries the checkout label of the running instance.
+/// the upload section values. The controls report through `on_event` —
+/// the single callback the controller sinks everything the user does
+/// through. The window title carries the checkout label of the running
+/// instance.
 pub(crate) fn build(
     mtm: MainThreadMarker,
     capture_combo: &str,
@@ -297,7 +380,7 @@ pub(crate) fn build(
     open_combo: &str,
     upload_provider: &ArtifactsProviderConfig,
     checkout_label: &str,
-    target: &AppController,
+    on_event: impl Fn(PrefsEvent) + 'static,
 ) -> PrefsWindow {
     let field_rows_visible = usize::from(upload_provider.enabled);
     let window = unsafe {
@@ -324,20 +407,16 @@ pub(crate) fn build(
     }
     window.center();
 
-    let content = window.contentView().expect("content view");
+    // The controls are built before the view that owns them (its ivars
+    // carry them), then wired to the view itself: the actions land on the
+    // view's `rowClicked:`/`providerToggled:`, the fields' text changes on
+    // its `controlTextDidChange:`.
     let stack = NSStackView::new(mtm);
     stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
     // Rows stretch to the full width, so their trailing combo buttons line up.
     stack.setAlignment(NSLayoutAttribute::Width);
     stack.setDistribution(NSStackViewDistribution::GravityAreas);
     stack.setSpacing(ROW_SPACING);
-    let size = content.bounds().size;
-    stack.setFrame(CGRect::new(
-        CGPoint::new(CONTENT_MARGIN, CONTENT_MARGIN),
-        CGSize::new(size.width - 2.0 * CONTENT_MARGIN, size.height - 2.0 * CONTENT_MARGIN),
-    ));
-    stack.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
-    content.addSubview(&stack);
 
     let (capture_row, capture_button) = row(mtm, "Capture Frozen Area", capture_combo, ROW_CAPTURE);
     let (capture_edit_row, capture_edit_button) =
@@ -363,9 +442,9 @@ pub(crate) fn build(
         )
     };
     checkbox.setState(if upload_provider.enabled {
-        objc2_app_kit::NSControlStateValueOn
+        NSControlStateValueOn
     } else {
-        objc2_app_kit::NSControlStateValueOff
+        NSControlStateValueOff
     });
     stack.addArrangedSubview(&checkbox);
 
@@ -390,46 +469,61 @@ pub(crate) fn build(
         }
         field_rows.push(row_stack);
     }
-    let upload = UploadSectionUi {
-        checkbox,
-        token_field: token_field.expect("registry must define the token field"),
-        project_field: project_field.expect("registry must define the project field"),
-        proxy_field: proxy_field.expect("registry must define the proxy field"),
-        field_rows,
-    };
+
+    let view = PrefsView::with_controls(
+        mtm,
+        PrefsViewIvars {
+            stack,
+            capture_button,
+            capture_edit_button,
+            capture_upload_button,
+            open_button,
+            checkbox,
+            token_field: token_field.expect("registry must define the token field"),
+            project_field: project_field.expect("registry must define the project field"),
+            proxy_field: proxy_field.expect("registry must define the proxy field"),
+            field_rows,
+            on_event: RefCell::new(Some(Box::new(on_event))),
+        },
+    );
 
     for button in [
-        &capture_button,
-        &capture_edit_button,
-        &capture_upload_button,
-        &open_button,
+        &view.ivars().capture_button,
+        &view.ivars().capture_edit_button,
+        &view.ivars().capture_upload_button,
+        &view.ivars().open_button,
     ] {
-        // SAFETY: target is the app controller, alive for the process.
+        // SAFETY: target is the view, alive as long as the window (kept by
+        // the controller for the process lifetime).
         unsafe {
-            button.setTarget(Some(target));
-            button.setAction(Some(sel!(prefsRowClicked:)));
+            button.setTarget(Some(&view));
+            button.setAction(Some(sel!(rowClicked:)));
         }
     }
-    // SAFETY: target is the app controller, alive for the process.
+    // SAFETY: see above.
     unsafe {
-        upload.checkbox.setTarget(Some(target));
-        upload.checkbox.setAction(Some(sel!(uploadProviderToggled:)));
+        view.ivars().checkbox.setTarget(Some(&view));
+        view.ivars().checkbox.setAction(Some(sel!(providerToggled:)));
     }
-    let delegate = ProtocolObject::from_ref(target);
-    // SAFETY: the delegate is the app controller, alive for the process.
+    let delegate = ProtocolObject::from_ref(&*view);
+    // SAFETY: the delegate is the view itself, alive with the window.
     unsafe {
-        upload.token_field.setDelegate(Some(delegate));
-        upload.project_field.setDelegate(Some(delegate));
-        upload.proxy_field.setDelegate(Some(delegate));
+        view.ivars().token_field.setDelegate(Some(delegate));
+        view.ivars().project_field.setDelegate(Some(delegate));
+        view.ivars().proxy_field.setDelegate(Some(delegate));
     }
 
-    PrefsWindow {
-        window,
-        capture_button,
-        capture_edit_button,
-        capture_upload_button,
-        open_button,
-        upload,
-        stack,
-    }
+    // The view is the window's content: its frame follows the content rect.
+    window.setContentView(Some(&view));
+    let size = view.bounds().size;
+    view.ivars().stack.setFrame(CGRect::new(
+        CGPoint::new(CONTENT_MARGIN, CONTENT_MARGIN),
+        CGSize::new(size.width - 2.0 * CONTENT_MARGIN, size.height - 2.0 * CONTENT_MARGIN),
+    ));
+    view.ivars().stack.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    view.addSubview(&view.ivars().stack);
+
+    PrefsWindow { window, view }
 }

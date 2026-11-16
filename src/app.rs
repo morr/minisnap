@@ -13,15 +13,14 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventType,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask, NSEventType,
     NSFontWeightSemibold, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSTextFieldDelegate, NSWindowDelegate,
+    NSStatusItem, NSWindowDelegate,
 };
 use objc2_core_foundation::CGPoint;
 use objc2_foundation::{
     NSDefaultRunLoopMode, NSNotificationCenter, NSRunLoop, NSRunLoopCommonModes, NSString,
-    NSNotification, NSTimer,
+    NSTimer,
 };
 use objc2_app_kit::NSApplicationDidChangeScreenParametersNotification;
 
@@ -201,39 +200,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(prefsRowClicked:))]
-        fn prefs_row_clicked(&self, sender: Option<&AnyObject>) {
-            let Some(sender) = sender else { return };
-            // SAFETY: the sender is the clicked NSButton; `tag` is the
-            // NSView accessor we stamped on the button when building.
-            let tag: isize = unsafe { msg_send![sender, tag] };
-            let started = self.ivars().recorder.borrow_mut().begin(tag);
-            if started {
-                self.push_prefs_state();
-            }
-        }
-
-        /// The upload-section checkbox flipped: persist the enabled state
-        /// right away and reveal/hide the provider fields.
-        #[unsafe(method(uploadProviderToggled:))]
-        fn upload_provider_toggled(&self, sender: Option<&AnyObject>) {
-            let Some(sender) = sender else { return };
-            // SAFETY: the sender is the section's switch NSButton.
-            let state: isize = unsafe { msg_send![sender, state] };
-            let enabled = state == NSControlStateValueOn;
-            {
-                let mut config = self.ivars().config.borrow_mut();
-                config.upload.artifacts.enabled = enabled;
-                if let Some(path) = Config::standard_path() {
-                    if let Err(e) = config.save_to(&path) {
-                        crate::log!("prefs: cannot save config: {e}");
-                    }
-                }
-            }
-            crate::log!("prefs: upload provider enabled={enabled}");
-            self.push_prefs_state();
-        }
-
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
             // The registry record belongs to this process only while it
@@ -346,17 +312,6 @@ define_class!(
         }
     }
 
-    unsafe impl NSControlTextEditingDelegate for AppController {
-        /// This controller is the delegate of the upload-section fields
-        /// only, so any text change here is a token/project edit: persist
-        /// the config right away (the change acts without a relaunch).
-        #[unsafe(method(controlTextDidChange:))]
-        fn control_text_did_change(&self, _notification: &NSNotification) {
-            self.upload_fields_changed();
-        }
-    }
-
-    unsafe impl NSTextFieldDelegate for AppController {}
 );
 
 impl AppController {
@@ -959,6 +914,9 @@ impl AppController {
                     config.upload.artifacts.clone(),
                 )
             };
+            // The window reports through the single callback; the weak
+            // controller keeps the closure's lifetime off the window's.
+            let weak = Weak::new(self);
             *slot = Some(prefs::build(
                 mtm,
                 &capture_combo,
@@ -967,7 +925,11 @@ impl AppController {
                 &open_combo,
                 &upload_provider,
                 &self.ivars().checkout_label,
-                self,
+                move |event| {
+                    if let Some(controller) = weak.load() {
+                        controller.handle_prefs_event(event);
+                    }
+                },
             ));
         }
         // Ordering the window key must wait until the tray menu stops
@@ -1251,28 +1213,60 @@ impl AppController {
         prefs_window.set_state(&state);
     }
 
-    /// The upload-section text fields changed (every keystroke): persist
-    /// the token, project and proxy right away, so the next upload uses
-    /// them without a relaunch.
-    fn upload_fields_changed(&self) {
-        let prefs_guard = self.ivars().prefs.borrow();
-        let Some(prefs_window) = prefs_guard.as_ref() else {
-            return;
-        };
-        let mut config = self.ivars().config.borrow_mut();
-        let artifacts = &mut config.upload.artifacts;
-        let (token, project, proxy) = prefs_window.field_values();
-        let changed =
-            token != artifacts.token || project != artifacts.project || proxy != artifacts.proxy;
-        artifacts.token = token;
-        artifacts.project = project;
-        artifacts.proxy = proxy;
-        if changed {
-            if let Some(path) = Config::standard_path() {
-                if let Err(e) = config.save_to(&path) {
-                    crate::log!("prefs: cannot save config: {e}");
+    /// Sink of the preferences window's events. The bodies are the same
+    /// handlers the controls used to drive directly, now on the event seam.
+    fn handle_prefs_event(&self, event: prefs::PrefsEvent) {
+        match event {
+            prefs::PrefsEvent::RowClicked(tag) => {
+                let started = self.ivars().recorder.borrow_mut().begin(tag);
+                if started {
+                    self.push_prefs_state();
                 }
             }
+            // The upload-section checkbox flipped: persist the enabled
+            // state right away and repaint (the fields' visibility rides
+            // in the state).
+            prefs::PrefsEvent::ProviderToggled(enabled) => {
+                {
+                    let mut config = self.ivars().config.borrow_mut();
+                    config.upload.artifacts.enabled = enabled;
+                    if let Some(path) = Config::standard_path() {
+                        if let Err(e) = config.save_to(&path) {
+                            crate::log!("prefs: cannot save config: {e}");
+                        }
+                    }
+                }
+                crate::log!("prefs: upload provider enabled={enabled}");
+                self.push_prefs_state();
+            }
+            // The upload-section text fields changed (every keystroke):
+            // persist the token, project and proxy right away, so the next
+            // upload uses them without a relaunch.
+            prefs::PrefsEvent::FieldsChanged {
+                token,
+                project,
+                proxy,
+            } => {
+                let mut config = self.ivars().config.borrow_mut();
+                let artifacts = &mut config.upload.artifacts;
+                let changed = token != artifacts.token
+                    || project != artifacts.project
+                    || proxy != artifacts.proxy;
+                artifacts.token = token;
+                artifacts.project = project;
+                artifacts.proxy = proxy;
+                if changed {
+                    if let Some(path) = Config::standard_path() {
+                        if let Err(e) = config.save_to(&path) {
+                            crate::log!("prefs: cannot save config: {e}");
+                        }
+                    }
+                }
+            }
+            // The recorder's outcomes reach this handler once the machine
+            // and its key monitor move into the window.
+            prefs::PrefsEvent::CombinationRecorded { .. } => {}
+            prefs::PrefsEvent::RecordingCancelled(_) => {}
         }
     }
 
