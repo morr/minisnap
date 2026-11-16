@@ -221,10 +221,14 @@ impl Hud {
         let grid_ref: &CGPath = &grid_path;
         grid.setPath(Some(grid_ref));
 
-        // Crosshair through the center cell = the logical pixel under the
-        // cursor (the contents image is drawn top-down; layer coords grow
-        // up). With the odd sample side the cell center sits at exactly
-        // half the loupe, so the crosshair is equidistant from all edges.
+        // Crosshair through the cursor cell (the contents image is drawn
+        // top-down; layer coords grow up). The path crosses at the exact
+        // middle cell — the unclamped position — but the layer is
+        // repositioned per update: when the sample clamps at a display
+        // edge, the cursor cell leaves the middle and the whole crosshair
+        // follows it, so the crossing always marks the pixel under the
+        // cursor. The lines overshoot the loupe by its full size, so any
+        // clamped shift still crosses the whole loupe.
         let cross = CAShapeLayer::new();
         cross.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(LOUPE_SIZE_PT, LOUPE_SIZE_PT)));
         let cell_center = ((LOUPE_SAMPLE_PX / 2.0).floor() + 0.5) * LOUPE_ZOOM_PT;
@@ -232,10 +236,30 @@ impl Hud {
         let cross_path = CGMutablePath::new();
         // SAFETY: plain C path builders with a null transform.
         unsafe {
-            CGMutablePath::move_to_point(Some(&cross_path), std::ptr::null(), 0.0, cross_y);
-            CGMutablePath::add_line_to_point(Some(&cross_path), std::ptr::null(), LOUPE_SIZE_PT, cross_y);
-            CGMutablePath::move_to_point(Some(&cross_path), std::ptr::null(), cell_center, 0.0);
-            CGMutablePath::add_line_to_point(Some(&cross_path), std::ptr::null(), cell_center, LOUPE_SIZE_PT);
+            CGMutablePath::move_to_point(
+                Some(&cross_path),
+                std::ptr::null(),
+                -LOUPE_SIZE_PT,
+                cross_y,
+            );
+            CGMutablePath::add_line_to_point(
+                Some(&cross_path),
+                std::ptr::null(),
+                2.0 * LOUPE_SIZE_PT,
+                cross_y,
+            );
+            CGMutablePath::move_to_point(
+                Some(&cross_path),
+                std::ptr::null(),
+                cell_center,
+                -LOUPE_SIZE_PT,
+            );
+            CGMutablePath::add_line_to_point(
+                Some(&cross_path),
+                std::ptr::null(),
+                cell_center,
+                2.0 * LOUPE_SIZE_PT,
+            );
         }
         let cross_ref: &CGPath = &cross_path;
         cross.setPath(Some(cross_ref));
@@ -553,6 +577,11 @@ impl Hud {
         }
         loupe.setFrame(layout.loupe_frame);
         loupe.setHidden(false);
+        // The crosshair rides with the cursor cell (see loupe_layout):
+        // centered while the sample is unclamped, shifted when the clamp
+        // pushes the cell off-center at a display edge. setPosition only —
+        // the path never re-rasterizes.
+        self.loupe_cross.setPosition(layout.cross_position);
 
         // Monosnap-style readout pinned under the loupe: cursor coordinates
         // while idle, the selection size while dragging. Logical pixels.
@@ -703,6 +732,10 @@ struct LoupeLayout {
     /// Logical-pixel sample rect around the cursor, kept fully inside the
     /// sampler bitmap; the cursor pixel stays the center cell.
     sample_rect: CGRect,
+    /// Crosshair position in loupe-local points (the layer's center lands
+    /// there): the cursor cell's center, shifted off the loupe middle when
+    /// the sample rect clamps at a display edge.
+    cross_position: CGPoint,
     /// The cursor in logical pixels (the readout text speaks them).
     cursor_logical: CGPoint,
 }
@@ -729,6 +762,17 @@ fn loupe_layout(cursor: CGPoint, screen: CGSize, scale: f64, sampler: &FrameSamp
             (py - side).clamp(0.0, lh - LOUPE_SAMPLE_PX),
         ),
         CGSize::new(LOUPE_SAMPLE_PX, LOUPE_SAMPLE_PX),
+    );
+    // The cursor cell inside the sample window, then its center in
+    // loupe-local points (the contents draw top-down; layer coords grow
+    // up). Unclamped this is the loupe's exact middle; clamped at a
+    // display edge the cell rides with the sample and the crosshair
+    // follows it — the crossing always marks the pixel under the cursor.
+    let cell_x = px - sample_rect.origin.x;
+    let cell_y = py - sample_rect.origin.y;
+    let cross_position = CGPoint::new(
+        (cell_x + 0.5) * LOUPE_ZOOM_PT,
+        LOUPE_SIZE_PT - (cell_y + 0.5) * LOUPE_ZOOM_PT,
     );
 
     let lx = if cursor.x + LOUPE_GAP_PT + LOUPE_SIZE_PT <= screen.width {
@@ -762,6 +806,7 @@ fn loupe_layout(cursor: CGPoint, screen: CGSize, scale: f64, sampler: &FrameSamp
         loupe_frame,
         label_frame,
         sample_rect,
+        cross_position,
         cursor_logical,
     }
 }
@@ -907,6 +952,43 @@ mod tests {
             l.cursor_logical.y + 0.5,
             "cursor cell centered vertically"
         );
+        // Unclamped, the crosshair sits in the loupe's exact middle.
+        assert_eq!(l.cross_position, CGPoint::new(LOUPE_SIZE_PT / 2.0, LOUPE_SIZE_PT / 2.0));
+    }
+
+    #[test]
+    fn crosshair_follows_the_cursor_cell_when_the_sample_clamps() {
+        let sampler = layout_sampler(); // 64×64 logical pixels
+        let screen = CGSize::new(800.0, 64.0);
+        // Logical (60, 32): the sample clamps at the bitmap's right edge
+        // (sx = 43), the cursor cell rides to column 17 — the crosshair
+        // marks that cell, not the loupe's middle.
+        let l = loupe_layout(CGPoint::new(60.0, 32.0), screen, 1.0, &sampler);
+        assert_eq!(l.sample_rect.origin.x, 64.0 - LOUPE_SAMPLE_PX);
+        assert_eq!(
+            l.cross_position.x,
+            (60.0 - l.sample_rect.origin.x + 0.5) * LOUPE_ZOOM_PT
+        );
+        // Logical (10, 61): the sample clamps at the bitmap's bottom
+        // (sy = 43), the cursor cell rides to row 18.
+        let l = loupe_layout(CGPoint::new(10.0, 3.0), screen, 1.0, &sampler);
+        assert_eq!(l.sample_rect.origin.y, 64.0 - LOUPE_SAMPLE_PX);
+        assert_eq!(
+            l.cross_position.y,
+            LOUPE_SIZE_PT - (61.0 - l.sample_rect.origin.y + 0.5) * LOUPE_ZOOM_PT
+        );
+    }
+
+    #[test]
+    fn crosshair_path_spans_past_the_loupe_bounds() {
+        // The crosshair layer shifts with the clamped cursor cell, so its
+        // fixed path must overshoot the loupe: the lines keep crossing the
+        // whole loupe at any shift (max half the sample side).
+        let hud = Hud::new();
+        let path = hud.loupe_cross.path().expect("crosshair path");
+        let bbox = CGPath::bounding_box(Some(&path));
+        assert!(bbox.size.width >= LOUPE_SIZE_PT);
+        assert!(bbox.size.height >= LOUPE_SIZE_PT);
     }
 
     #[test]
