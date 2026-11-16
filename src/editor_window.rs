@@ -288,6 +288,9 @@ define_class!(
                 124 => self.page(1),
                 // Backspace and forward delete remove the selection.
                 51 | 117 => self.delete_selected(),
+                // A printable keystroke with a text element selected opens
+                // its in-place edit; the keystroke lands in the field.
+                _ if self.key_opens_text_edit(event) => self.begin_selected_text_edit(event),
                 _ => {}
             }
         }
@@ -807,6 +810,72 @@ impl EditorView {
         }
         ivars.selection.set(None);
         self.redraw();
+    }
+
+    /// Whether a keystroke should open the selected text element's edit:
+    /// a printable character without command/control modifiers, no open
+    /// field editor, no frame mode up, and a text/callout element under
+    /// the selection (the spec's «Правка текста» trigger — the element is
+    /// selected and the user starts typing).
+    fn key_opens_text_edit(&self, event: &NSEvent) -> bool {
+        let ivars = self.ivars();
+        if ivars.text_editor.borrow().is_some() || ivars.machine.borrow().frame_active() {
+            return false;
+        }
+        let Some(id) = ivars.selection.get() else {
+            return false;
+        };
+        let editable = ivars
+            .shot
+            .borrow()
+            .as_ref()
+            .and_then(|shot| shot.doc.element(id))
+            .is_some_and(|el| {
+                matches!(el.kind, ElementKind::Text { .. } | ElementKind::Callout { .. })
+            });
+        if !editable {
+            return false;
+        }
+        // Command and control combos stay with the shortcuts above (and
+        // the system's); shift rides along — it is how capitals type.
+        if event
+            .modifierFlags()
+            .intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+        {
+            return false;
+        }
+        // Printable input only: no control characters and no function
+        // keys (F1 and the arrows live in the 0xF700–0xF8FF range).
+        event.characters().is_some_and(|chars| {
+            chars.to_string().chars().next().is_some_and(|c| {
+                !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c)
+            })
+        })
+    }
+
+    /// Open the selected text element's edit from the keyboard and put the
+    /// keystroke's characters into the field. The edit opens with the text
+    /// pre-selected (as ever), so the characters replace it — the same
+    /// shape the mouse-opened edit gives the typing that follows.
+    fn begin_selected_text_edit(&self, event: &NSEvent) {
+        let Some(id) = self.ivars().selection.get() else {
+            return;
+        };
+        self.begin_text_edit(TextTarget::Existing { id });
+        let Some(chars) = event.characters().filter(|chars| !chars.is_empty()) else {
+            return;
+        };
+        let field = self.ivars().text_editor.borrow().clone();
+        if let Some(editor) = field.as_ref().and_then(|field| field.currentEditor()) {
+            // The keystroke replaces the pre-selected text, like the
+            // typing that follows a mouse-opened edit. Through the NSText
+            // API: `insertText:` on the view itself is the input system's
+            // entry, not an application's.
+            if let Some(text_view) = editor.downcast_ref::<NSTextView>() {
+                let range = text_view.selectedRange();
+                editor.replaceCharactersInRange_withString(range, &chars);
+            }
+        }
     }
 
     /// Put the current composite — frame plus elements, no markers or
