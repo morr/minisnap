@@ -875,7 +875,14 @@ impl AppController {
             .as_ref()
             .map(|editor| editor.agent_state());
         let overlay_active = self.ivars().overlay.borrow().is_active();
-        let prefs_open = self.ivars().prefs.borrow().is_some();
+        // Open means visible: the slot keeps the window object for reuse
+        // after it is closed (hidden), like the editor visibility predicate.
+        let prefs_open = self
+            .ivars()
+            .prefs
+            .borrow()
+            .as_ref()
+            .is_some_and(|prefs| prefs.window.isVisible());
         let mut windows = Vec::new();
         if let Some(editor) = self.ivars().editor.borrow().as_ref() {
             windows.push(agent_window_info("editor", &editor.window));
