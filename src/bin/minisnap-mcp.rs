@@ -358,6 +358,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Vec<Value>, String> {
                 &format!("/log?offset={offset}"),
                 None,
             )?;
+            check_envelope_error(&response)?;
             Ok(vec![text_content(picked.annotate(format!(
                 "log of {}:\n{}",
                 picked.instance.label(),
