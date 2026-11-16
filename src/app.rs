@@ -1097,7 +1097,6 @@ impl AppController {
                 config.capture_upload_hotkey.key,
             ),
             open_combo: hotkeys::render_combo(config.open_hotkey.mods, config.open_hotkey.key),
-            recording_row: None,
             upload_enabled: config.upload.artifacts.enabled,
             token: config.upload.artifacts.token.clone(),
             project: config.upload.artifacts.project.clone(),

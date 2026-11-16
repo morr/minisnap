@@ -93,14 +93,13 @@ const UPLOAD_PROVIDERS: &[UploadProvider] = &[UploadProvider {
 /// and the recorder machine and repaints through `set_state`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrefsState {
-    /// Rendered combination shown by each recorder row button.
+    /// Rendered combination shown by each recorder row button. While a
+    /// row records, its button shows the "Press keys…" prompt instead —
+    /// that fact lives in the window's recorder, not in the snapshot.
     pub capture_combo: String,
     pub capture_edit_combo: String,
     pub capture_upload_combo: String,
     pub open_combo: String,
-    /// The row currently recording a combination; its button shows the
-    /// "Press keys…" prompt instead of its combination.
-    pub recording_row: Option<isize>,
     /// Whether the upload provider is enabled; its fields show only then.
     pub upload_enabled: bool,
     pub token: String,
@@ -602,7 +601,6 @@ pub(crate) fn build(
                 capture_edit_combo: capture_edit_combo.to_string(),
                 capture_upload_combo: capture_upload_combo.to_string(),
                 open_combo: open_combo.to_string(),
-                recording_row: None,
                 upload_enabled: upload_provider.enabled,
                 token: upload_provider.token.clone(),
                 project: upload_provider.project.clone(),
