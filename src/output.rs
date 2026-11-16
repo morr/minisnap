@@ -244,7 +244,7 @@ pub fn emit_shot(
     if let Err(e) = copy_to_pasteboard(&image) {
         crate::log!("output: pasteboard: {e}");
     }
-    let path = save_to_file(&image, dir, retention, scale)?;
+    let path = save_to_file(&image, dir, retention, scale).map_err(|e| format!("save: {e}"))?;
     crate::log!("output: saved {}", path.display());
     Ok(path)
 }

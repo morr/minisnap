@@ -1485,17 +1485,8 @@ impl AppController {
                 image,
                 scale,
             } => {
-                let Some(image) = crate::output::crop(&image, pixel_rect) else {
-                    crate::log!("output: empty selection rect {pixel_rect:?}");
-                    return;
-                };
-                crate::sound::play_shutter();
-                if let Err(e) = crate::output::copy_to_pasteboard(&image) {
-                    crate::log!("output: pasteboard: {e}");
-                }
-                match crate::output::save_to_file(&image, &save_dir, retention, scale) {
+                match crate::output::emit_shot(&image, pixel_rect, scale, &save_dir, retention) {
                     Ok(path) => {
-                        crate::log!("output: saved {}", path.display());
                         let _ = jobs_tx.send(MainJob::OpenEditor {
                             path: path.clone(),
                             only_if_visible: !matches!(kind, CaptureKind::Edit),
@@ -1509,7 +1500,7 @@ impl AppController {
                             }
                         }
                     }
-                    Err(e) => crate::log!("output: save: {e}"),
+                    Err(e) => crate::log!("output: {e}"),
                 }
             }
             OverlayOutcome::Cancelled => {}
