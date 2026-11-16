@@ -250,9 +250,10 @@ pub(crate) fn cg_rect(rect: Rect) -> CGRect {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{noisy_frame, pixel_bytes, solid_frame};
+    use super::super::tests::{frame_from_buf, noisy_frame, pixel_bytes, solid_frame};
     use super::super::{Element, ElementKind, Point, Rgba};
     use super::*;
+    use objc2::rc::Retained;
 
     const MAGENTA: Rgba = [1.0, 0.0, 1.0, 1.0];
     const RED: Rgba = [1.0, 0.0, 0.0, 1.0];
@@ -431,5 +432,107 @@ mod tests {
             }
         }
         assert!(diffs > 0, "pixelation left the region unchanged");
+    }
+
+    /// Left of `split` in `left`, right in `right`: a frame whose color
+    /// boundary can sit exactly on a mosaic block edge (10-px blocks tile
+    /// 40×20 without remainder).
+    fn split_frame(
+        w: usize,
+        h: usize,
+        split: usize,
+        left: [u8; 4],
+        right: [u8; 4],
+    ) -> Retained<CGImage> {
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let c = if x < split { left } else { right };
+                let i = (y * w + x) * 4;
+                buf[i..i + 4].copy_from_slice(&c);
+            }
+        }
+        frame_from_buf(&buf, w, h)
+    }
+
+    #[test]
+    fn blur_grid_is_anchored_to_the_frame() {
+        let base = split_frame(40, 20, 20, [255, 0, 0, 255], [0, 0, 255, 255]);
+        let blur_at = |x: f64, y: f64, w: f64, h: f64| {
+            let element = Element {
+                id: 1,
+                kind: ElementKind::Blur {
+                    rect: Rect::new(x, y, w, h),
+                },
+            };
+            let composite = render_composite(&base, &[element]).expect("composite");
+            pixel_bytes(&composite)
+        };
+
+        // The same frame coordinate shows the same block color whatever the
+        // region's own origin is: the grid belongs to the frame, not the rect.
+        let full = blur_at(0.0, 0.0, 40.0, 20.0);
+        let shifted = blur_at(5.0, 4.0, 30.0, 12.0);
+        for x in [6usize, 14, 22, 30] {
+            for y in [5usize, 10, 14] {
+                assert_eq!(
+                    pixel(&full, 40, x, y),
+                    pixel(&shifted, 40, x, y),
+                    "pixel ({x},{y}) moved with the region"
+                );
+            }
+        }
+
+        // The block edge sits at the frame's own 20-px boundary — red before
+        // it, blue after it, in both composites.
+        assert!(pixel(&full, 40, 19, 10)[0] > 200, "red before the boundary");
+        assert!(pixel(&full, 40, 20, 10)[2] > 200, "blue after the boundary");
+        assert!(pixel(&shifted, 40, 19, 10)[0] > 200, "red before the boundary");
+        assert!(pixel(&shifted, 40, 20, 10)[2] > 200, "blue after the boundary");
+    }
+
+    #[test]
+    fn blur_region_smaller_than_a_block_is_uniform() {
+        let base = split_frame(40, 20, 20, [255, 0, 0, 255], [0, 0, 255, 255]);
+        // A 6×4 region inside one red block shows that block's flat color.
+        let element = Element {
+            id: 1,
+            kind: ElementKind::Blur {
+                rect: Rect::new(2.0, 3.0, 6.0, 4.0),
+            },
+        };
+        let composite = render_composite(&base, &[element]).expect("composite");
+        let bytes = pixel_bytes(&composite);
+        for y in 3..7usize {
+            for x in 2..8usize {
+                let px = pixel(&bytes, 40, x, y);
+                assert!(px[0] > 200 && px[2] < 100, "uniform red at ({x},{y}): {px:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn blur_region_clamps_to_the_frame() {
+        let base = split_frame(40, 20, 20, [255, 0, 0, 255], [0, 0, 255, 255]);
+        // A region hanging past the bottom-right corner clips to the frame;
+        // everything outside the clipped rect stays original.
+        let element = Element {
+            id: 1,
+            kind: ElementKind::Blur {
+                rect: Rect::new(30.0, 10.0, 30.0, 30.0),
+            },
+        };
+        let composite = render_composite(&base, &[element]).expect("composite");
+        let orig = pixel_bytes(&base);
+        let bytes = pixel_bytes(&composite);
+        assert_eq!(pixel(&bytes, 40, 20, 10), pixel(&orig, 40, 20, 10));
+        assert_eq!(pixel(&bytes, 40, 10, 5), pixel(&orig, 40, 10, 5));
+        // Inside the clipped rect (30, 10, 10, 10): the last blue blocks.
+        for y in 10..20usize {
+            for x in 30..40usize {
+                let px = pixel(&bytes, 40, x, y);
+                assert!(px[2] > 200 && px[0] < 100, "uniform blue at ({x},{y}): {px:?}");
+            }
+        }
     }
 }

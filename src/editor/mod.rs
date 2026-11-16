@@ -635,7 +635,7 @@ mod tests {
 
     /// Wrap a caller-filled RGBA byte buffer as an image — the shared tail
     /// of the frame builders below.
-    fn frame_from_buf(buf: &[u8], w: usize, h: usize) -> Retained<CGImage> {
+    pub(crate) fn frame_from_buf(buf: &[u8], w: usize, h: usize) -> Retained<CGImage> {
         let space = CGColorSpace::new_device_rgb().expect("rgb colorspace");
         // SAFETY: buf outlives the context within this function.
         let ctx = unsafe {
