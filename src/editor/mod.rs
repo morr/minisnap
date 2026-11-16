@@ -466,6 +466,72 @@ fn set_element_size(kind: &mut ElementKind, size: f64) {
     }
 }
 
+/// Questions an element answers about itself: the capability and geometry
+/// queries consumers share — one match per question, next to the mutation
+/// family above. The matches are exhaustive on purpose: a new `ElementKind`
+/// variant must answer every question instead of silently inheriting
+/// another kind's answer.
+impl Element {
+    /// Whether the element carries editable text: a text element or a
+    /// callout (its text block).
+    pub fn is_textlike(&self) -> bool {
+        matches!(self.kind, ElementKind::Text { .. } | ElementKind::Callout { .. })
+    }
+
+    /// The stroke width the width slider styles; None for kinds without a
+    /// stroke (text, blur) — a callout's stroke is its pointer arrow.
+    pub fn stroke_width(&self) -> Option<f64> {
+        match &self.kind {
+            ElementKind::Arrow { width, .. }
+            | ElementKind::Rect { width, .. }
+            | ElementKind::Line { width, .. }
+            | ElementKind::Pen { width, .. }
+            | ElementKind::Callout { width, .. } => Some(*width),
+            ElementKind::Text { .. } | ElementKind::Blur { .. } => None,
+        }
+    }
+
+    /// Whether recoloring applies to the element (it has a color); blur
+    /// has none and stays as it is.
+    pub fn recolorable(&self) -> bool {
+        !matches!(self.kind, ElementKind::Blur { .. })
+    }
+
+    /// The endpoint dots of the element (the selection markers): both ends
+    /// of an arrow/line/callout, a pen trace's first and last points.
+    /// Kinds drawn as a region or a text block have no ends — their
+    /// markers come from `block_rect`.
+    pub fn endpoints(&self) -> Vec<Point> {
+        match &self.kind {
+            ElementKind::Arrow { a, b, .. } | ElementKind::Line { a, b, .. } => vec![*a, *b],
+            ElementKind::Callout { tip, anchor, .. } => vec![*tip, *anchor],
+            ElementKind::Pen { points, .. } => match (points.first(), points.last()) {
+                (Some(first), Some(last)) => vec![*first, *last],
+                _ => Vec::new(),
+            },
+            ElementKind::Rect { .. } | ElementKind::Text { .. } | ElementKind::Blur { .. } => {
+                Vec::new()
+            }
+        }
+    }
+
+    /// The element's rectangular footprint: a rect/blur region (as
+    /// authored — drafts standardize at commit) or a measured text block
+    /// (top-left origin). Kinds drawn as strokes have none — their
+    /// silhouette is not a box.
+    pub fn block_rect(&self) -> Option<Rect> {
+        match &self.kind {
+            ElementKind::Rect { rect, .. } | ElementKind::Blur { rect } => Some(*rect),
+            ElementKind::Text { origin, text, size, .. } => text::measure_block(text, *size)
+                .map(|m| Rect::new(origin.x, origin.y, m.width, m.height)),
+            ElementKind::Arrow { .. }
+            | ElementKind::Line { .. }
+            | ElementKind::Pen { .. }
+            | ElementKind::Callout { .. } => None,
+        }
+    }
+}
+
 /// Clamp a text/callout block into the base frame at its (new) size: the
 /// authored position holds while the block fits, a block pushed past an
 /// edge shifts inward minimally. Lives inside `apply_cmd`, so the journal
@@ -1235,5 +1301,104 @@ mod tests {
         );
         // Fully outside: empty — the caller's no-op signal.
         assert!(clamp_crop_rect(Rect::new(100.0, 100.0, 10.0, 10.0), 64.0, 64.0).is_empty());
+    }
+
+    #[test]
+    fn element_queries_answer_per_kind() {
+        let arrow_el = arrow(1, 10.0, 10.0, 40.0, 40.0);
+        let line_el = Element {
+            id: 2,
+            kind: ElementKind::Line {
+                a: pt(1.0, 1.0),
+                b: pt(9.0, 9.0),
+                color: [1.0, 0.0, 1.0, 1.0],
+                width: 2.0,
+            },
+        };
+        let rect_el = Element {
+            id: 3,
+            kind: ElementKind::Rect {
+                rect: Rect::new(10.0, 20.0, 30.0, 40.0),
+                color: [1.0, 0.0, 1.0, 1.0],
+                width: 2.0,
+            },
+        };
+        let pen_el = Element {
+            id: 4,
+            kind: ElementKind::Pen {
+                points: vec![pt(5.0, 5.0), pt(9.0, 9.0), pt(15.0, 15.0)],
+                color: [1.0, 0.0, 1.0, 1.0],
+                width: 3.0,
+            },
+        };
+        let text_el = Element {
+            id: 5,
+            kind: ElementKind::Text {
+                origin: pt(3.0, 4.0),
+                text: "привет".into(),
+                color: [1.0, 0.0, 1.0, 1.0],
+                size: 14.0,
+            },
+        };
+        let callout_el = Element {
+            id: 6,
+            kind: ElementKind::Callout {
+                tip: pt(1.0, 1.0),
+                anchor: pt(30.0, 40.0),
+                text: "мир".into(),
+                color: [1.0, 0.0, 1.0, 1.0],
+                size: 14.0,
+                width: 5.0,
+            },
+        };
+        let blur_el = Element {
+            id: 7,
+            kind: ElementKind::Blur {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            },
+        };
+
+        // Textlike: text and callout only.
+        assert!(text_el.is_textlike());
+        assert!(callout_el.is_textlike());
+        assert!(!arrow_el.is_textlike());
+        assert!(!rect_el.is_textlike());
+        assert!(!blur_el.is_textlike());
+
+        // Stroke width: a callout's stroke is its pointer's; text and blur
+        // have none.
+        assert_eq!(arrow_el.stroke_width(), Some(3.0));
+        assert_eq!(rect_el.stroke_width(), Some(2.0));
+        assert_eq!(callout_el.stroke_width(), Some(5.0));
+        assert_eq!(text_el.stroke_width(), None);
+        assert_eq!(blur_el.stroke_width(), None);
+
+        // Recolorable: everything with a color; blur has none.
+        assert!(arrow_el.recolorable());
+        assert!(text_el.recolorable());
+        assert!(callout_el.recolorable());
+        assert!(!blur_el.recolorable());
+
+        // Endpoints: both ends of arrow/line/callout, a pen trace's first
+        // and last; region and text kinds have none.
+        assert_eq!(arrow_el.endpoints(), vec![pt(10.0, 10.0), pt(40.0, 40.0)]);
+        assert_eq!(line_el.endpoints(), vec![pt(1.0, 1.0), pt(9.0, 9.0)]);
+        assert_eq!(callout_el.endpoints(), vec![pt(1.0, 1.0), pt(30.0, 40.0)]);
+        assert_eq!(pen_el.endpoints(), vec![pt(5.0, 5.0), pt(15.0, 15.0)]);
+        assert!(rect_el.endpoints().is_empty());
+        assert!(text_el.endpoints().is_empty());
+        assert!(blur_el.endpoints().is_empty());
+
+        // Block rect: the authored region for rect/blur, the measured block
+        // for text; strokes and the callout have none.
+        assert_eq!(rect_el.block_rect(), Some(Rect::new(10.0, 20.0, 30.0, 40.0)));
+        assert_eq!(blur_el.block_rect(), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        assert_eq!(
+            text_el.block_rect(),
+            crate::editor::hit_test::text_bounds(pt(3.0, 4.0), "привет", 14.0)
+        );
+        assert_eq!(arrow_el.block_rect(), None);
+        assert_eq!(pen_el.block_rect(), None);
+        assert_eq!(callout_el.block_rect(), None);
     }
 }
