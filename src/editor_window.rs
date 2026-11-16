@@ -1916,13 +1916,24 @@ impl EditorView {
         }
         // The leafing is itself a recalculation event: the list re-reads
         // the folder and steps from the cached current.
+        let open_path = self
+            .ivars()
+            .shot
+            .borrow()
+            .as_ref()
+            .map(|shot| shot.shot_path().to_path_buf());
         let Some(target) = self.ivars().shots.borrow_mut().page(delta) else {
             return;
         };
         let sessions_root = crate::editor::session::default_root();
         match OpenShot::open(target, &sessions_root) {
             Some(shot) => self.display_shot(shot),
-            None => crate::log!("editor: cannot open the paged shot"),
+            None => {
+                crate::log!("editor: cannot open the paged shot");
+                // The design contract for a failed neighbor open: the list
+                // recalcs, pinned back to the still-open shot.
+                self.ivars().shots.borrow_mut().refresh(open_path);
+            }
         }
     }
 
@@ -2013,14 +2024,14 @@ impl EditorView {
                 // A picked preset recolors the selected element (blur,
                 // which has no color, is skipped so undo never holds a
                 // no-op step).
-                    if let Some(id) = self.ivars().selection.get() {
-                        let recolorable = self
-                            .ivars()
-                            .shot
-                            .borrow()
-                            .as_ref()
-                            .and_then(|shot| shot.element(id))
-                            .is_some_and(|el| el.recolorable());
+                if let Some(id) = self.ivars().selection.get() {
+                    let recolorable = self
+                        .ivars()
+                        .shot
+                        .borrow()
+                        .as_ref()
+                        .and_then(|shot| shot.element(id))
+                        .is_some_and(|el| el.recolorable());
                     if recolorable {
                         let result = self
                             .ivars()
