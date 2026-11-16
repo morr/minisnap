@@ -940,15 +940,7 @@ impl ToolbarView {
         let disc = CALayer::new();
         disc.setCornerRadius(SWATCH_DISC / 2.0);
         disc.setBorderWidth(1.0);
-        disc.setBorderColor(Some(
-            &NSColor::colorWithSRGBRed_green_blue_alpha(
-                SWATCH_RING[0],
-                SWATCH_RING[1],
-                SWATCH_RING[2],
-                SWATCH_RING[3],
-            )
-            .CGColor(),
-        ));
+        disc.setBorderColor(Some(&ns_color(SWATCH_RING).CGColor()));
         disc.setName(Some(&NSString::from_str(DISC_LAYER_NAME)));
         // The hover plate — the same named sublayer the icon buttons carry,
         // so the swatch highlights with an equal square container; the
@@ -1111,9 +1103,7 @@ impl ToolbarView {
         // Re-center the disc and the plate on the button's settled bounds
         // (the stack may have re-laid the row since the last pass).
         center_toolbar_layers(button);
-        let [r, g, b, a] = color;
-        let color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
-        disc.setBackgroundColor(Some(&color.CGColor()));
+        disc.setBackgroundColor(Some(&ns_color(color).CGColor()));
     }
 
     /// Accent-wash the active tool's button, white-tint the others. The
@@ -1123,12 +1113,7 @@ impl ToolbarView {
     fn update_tool_highlight(&self, active: Option<Tool>) {
         self.ivars().active_tool.set(active);
         let accent: Retained<NSColor> = NSColor::controlAccentColor();
-        let icon = NSColor::colorWithSRGBRed_green_blue_alpha(
-            ICON_TINT[0],
-            ICON_TINT[1],
-            ICON_TINT[2],
-            ICON_TINT[3],
-        );
+        let icon = ns_color(ICON_TINT);
         animate_plate_changes(|| {
             for (tag, button) in self.ivars().tool_buttons.borrow().iter() {
                 if *tag == PAGE_PREV_TAG || *tag == PAGE_NEXT_TAG {
@@ -1164,18 +1149,8 @@ impl ToolbarView {
     fn update_page_buttons(&self, can_prev: bool, can_next: bool) {
         self.ivars().can_page_prev.set(can_prev);
         self.ivars().can_page_next.set(can_next);
-        let icon = NSColor::colorWithSRGBRed_green_blue_alpha(
-            ICON_TINT[0],
-            ICON_TINT[1],
-            ICON_TINT[2],
-            ICON_TINT[3],
-        );
-        let disabled = NSColor::colorWithSRGBRed_green_blue_alpha(
-            PAGE_DISABLED_TINT[0],
-            PAGE_DISABLED_TINT[1],
-            PAGE_DISABLED_TINT[2],
-            PAGE_DISABLED_TINT[3],
-        );
+        let icon = ns_color(ICON_TINT);
+        let disabled = ns_color(PAGE_DISABLED_TINT);
         for (tag, button) in self.ivars().tool_buttons.borrow().iter() {
             let (tint, is_disabled) = match *tag {
                 PAGE_PREV_TAG if !can_prev => (&disabled, true),
@@ -1300,24 +1275,9 @@ impl ToolbarView {
             Some(PAGE_NEXT_TAG) if !self.ivars().can_page_next.get() => None,
             hit => hit,
         };
-        let hover = NSColor::colorWithSRGBRed_green_blue_alpha(
-            HOVER_BG[0],
-            HOVER_BG[1],
-            HOVER_BG[2],
-            HOVER_BG[3],
-        );
-        let ring = NSColor::colorWithSRGBRed_green_blue_alpha(
-            SWATCH_RING[0],
-            SWATCH_RING[1],
-            SWATCH_RING[2],
-            SWATCH_RING[3],
-        );
-        let ring_hover = NSColor::colorWithSRGBRed_green_blue_alpha(
-            SWATCH_RING_HOVER[0],
-            SWATCH_RING_HOVER[1],
-            SWATCH_RING_HOVER[2],
-            SWATCH_RING_HOVER[3],
-        );
+        let hover = ns_color(HOVER_BG);
+        let ring = ns_color(SWATCH_RING);
+        let ring_hover = ns_color(SWATCH_RING_HOVER);
         animate_plate_changes(|| {
             for (tag, button) in self.ivars().tool_buttons.borrow().iter() {
                 if Some(*tag) == active {
@@ -1455,8 +1415,6 @@ impl ToolbarView {
             right: 8.0,
         });
         for (index, color) in COLOR_PRESETS.iter().enumerate() {
-            let [r, g, b, a] = *color;
-            let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
             // SAFETY: class convenience constructor, no external invariants.
             let button = unsafe {
                 NSButton::checkboxWithTitle_target_action(
@@ -1471,20 +1429,12 @@ impl ToolbarView {
             button.setFocusRingType(NSFocusRingType::None);
             button.setRefusesFirstResponder(true);
             if let Some(layer) = button.layer() {
-                layer.setBackgroundColor(Some(&ns_color.CGColor()));
+                layer.setBackgroundColor(Some(&ns_color(*color).CGColor()));
                 layer.setCornerRadius(PALETTE_SWATCH_SIZE / 2.0);
                 // The same bright resting outline as the toolbar swatch's
                 // disc: dark presets stay visible on the popover background.
                 layer.setBorderWidth(1.0);
-                layer.setBorderColor(Some(
-                    &NSColor::colorWithSRGBRed_green_blue_alpha(
-                        SWATCH_RING[0],
-                        SWATCH_RING[1],
-                        SWATCH_RING[2],
-                        SWATCH_RING[3],
-                    )
-                    .CGColor(),
-                ));
+                layer.setBorderColor(Some(&ns_color(SWATCH_RING).CGColor()));
             }
             // A borderless button with an empty title has no intrinsic
             // size: without constraints the popover's stack collapses the
@@ -1573,6 +1523,12 @@ impl ToolbarView {
         }
         None
     }
+}
+
+/// An sRGB color from a `[r, g, b, a]` plate constant — the one shape
+/// every toolbar color site builds from.
+pub(crate) fn ns_color(rgba: [f64; 4]) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(rgba[0], rgba[1], rgba[2], rgba[3])
 }
 
 /// An SF Symbol toolbar button with an empty title, tagged with the tool.
