@@ -16,6 +16,7 @@ pub(crate) mod drag;
 pub mod hit_test;
 pub mod render;
 pub mod session;
+pub mod sync;
 pub mod text;
 
 pub use session::{name_density, OpenShot};
