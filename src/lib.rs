@@ -15,6 +15,7 @@ pub mod hotkeys;
 pub mod logbuf;
 pub mod overlay;
 pub mod overlay_hud;
+pub mod overlay_session;
 pub mod output;
 pub mod permission;
 pub mod plates;

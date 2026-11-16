@@ -76,9 +76,9 @@ struct TargetInfo {
 
 | Событие | Возвращает |
 |---|---|
-| `begin(target, info)` | `()` — сброс в Idle (вход `show`) |
+| `begin()` | `()` — сброс в Idle, снятие `resolving` (вход `show`; TargetInfo приезжает позже, в `retarget`) |
 | `pointer_scan_ready()` | `bool` — active ∧ Idle (гейт `mouseMoved`) |
-| `cursor_moved(raw)` | `Option<CGPoint>` — клэмп в кадр + запоминание; `None` вне гейта |
+| `cursor_moved(raw)` | `Option<CGPoint>` — клэмп в кадр; `None` вне гейта (курсор машина не хранит — ivar `mouse` во вью оказался write-only и умер с адаптерами) |
 | `switch_allowed(index)` | `bool` — active ∧ ¬finishing ∧ index ≠ target |
 | `retarget(index, info)` | `()` — сброс Idle, обновление TargetInfo (вход `present_target`) |
 | `cursor_down(raw)` | `DownEffect { Ignored, StartDrag }` |
