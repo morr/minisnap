@@ -45,7 +45,7 @@ description: Domain map of minisnap's frozen-capture domain — the ScreenCaptur
 3. `Drag`: `mouseDown` снимает пульс, ставит `hud.dim`; `mouseDragged` — прямоугольник + подпись размера; за краем — `clamp_point`; переключений в протяжке нет, оси скрыты.
 4. `mouseUp`: смещение больше порога — drag: `selection_to_pixel_rect` → `finish(Selected)`. Иначе клик: разрешение уходит в фоновый поток и mpsc (почему — см. грабли); тик зовёт `Overlay::poll_resolved_click` → `finish(Selected)`; до ответа гварды глотают события мыши. Разрешение — `resolve_click_target` (ниже).
 5. `finish`: идемпотентен; вуали `orderOut`, `hud.hide` + `hud.drop_sampler` (десятки МБ); наружу `OverlayOutcome::Selected { pixel_rect, image, scale }`; окно `orderOut` до колбэка — вывод идёт на открытом рабочем столе.
-6. Отмена → `Cancelled`: Esc, клик по вуали (обычно недостижим — `mouseMoved` переключает цель раньше), смена конфигурации дисплеев — наблюдатели `screenDidChange:` и `screenParamsChanged:` в `app.rs`.
+6. Отмена → `Cancelled`: Esc, клик по вуали (обычно недостижим — `mouseMoved` переключает раньше), смена конфигурации дисплеев — наблюдатели `screenDidChange:` и `screenParamsChanged:` в `app.rs`.
 
 Исход уходит в `app.rs`: `Selected` → `output::crop` → буфер/файл (скейл цели — суффикс `@2x`)/редактор.
 
