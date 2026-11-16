@@ -475,7 +475,14 @@ impl Element {
     /// Whether the element carries editable text: a text element or a
     /// callout (its text block).
     pub fn is_textlike(&self) -> bool {
-        matches!(self.kind, ElementKind::Text { .. } | ElementKind::Callout { .. })
+        match &self.kind {
+            ElementKind::Text { .. } | ElementKind::Callout { .. } => true,
+            ElementKind::Arrow { .. }
+            | ElementKind::Rect { .. }
+            | ElementKind::Line { .. }
+            | ElementKind::Pen { .. }
+            | ElementKind::Blur { .. } => false,
+        }
     }
 
     /// The stroke width the width slider styles; None for kinds without a
@@ -494,7 +501,15 @@ impl Element {
     /// Whether recoloring applies to the element (it has a color); blur
     /// has none and stays as it is.
     pub fn recolorable(&self) -> bool {
-        !matches!(self.kind, ElementKind::Blur { .. })
+        match &self.kind {
+            ElementKind::Arrow { .. }
+            | ElementKind::Rect { .. }
+            | ElementKind::Line { .. }
+            | ElementKind::Pen { .. }
+            | ElementKind::Text { .. }
+            | ElementKind::Callout { .. } => true,
+            ElementKind::Blur { .. } => false,
+        }
     }
 
     /// The endpoint dots of the element (the selection markers): both ends
