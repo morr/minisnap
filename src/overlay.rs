@@ -35,9 +35,11 @@ extern "C" {
 #[derive(Debug)]
 pub enum OverlayOutcome {
     /// A final selection: the pixel rect of the T0 image plus the image
-    /// itself for the crop in the output stage, and the backing scale of
-    /// the display the selection finished on (the file name density
-    /// suffix).
+    /// itself for the crop in the output stage, and the frame's own
+    /// pixel-per-point ratio (`capture::image_scale`: image width over
+    /// frame width in points — on scaled displays it diverges from the
+    /// display's `backingScaleFactor`). Its only consumer is the file
+    /// name: the `@2x`-style density suffix of the saved shot.
     Selected {
         pixel_rect: CGRect,
         image: Retained<CGImage>,

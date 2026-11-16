@@ -67,6 +67,12 @@
   (`struct Hud`: attach/present/update/dim/hide/stop_border_pulse,
   `src/overlay_hud.rs`). Размещение лупы и подписи — чистая функция с
   юнит-тестами; новые HUD-слои не требуют правок present_target.
+- **Машина выделения (SelectionSession)** — чистые правила сессии выделения
+  оверлея: события мыши в display-local пунктах → фазы `Idle`/`Drag`, ось
+  «разрешение клика летит» и исходы `Selected`/`Cancelled` с эффектами для
+  вью; без AppKit-типов в interface (`src/overlay_session.rs`).
+  Обработчики `OverlayView` — тонкие адаптеры; SurfaceMap и презентация
+  цели остаются во вью (`src/overlay.rs`).
 
 ## Оболочка
 
