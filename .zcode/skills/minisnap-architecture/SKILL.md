@@ -26,7 +26,7 @@ description: Orientation map of the minisnap macOS screenshot utility codebase �
 | `src/overlay_hud.rs` | HUD оверлея — весь хром над кадром: dim-полосы, лупа (с даунсэмплом кадра), оси, подпись, красная рамка с пульсом |
 | `src/output.rs` | вывод результата: буфер обмена, тихое сохранение PNG, имена, ретенция, листинг папки |
 | `src/sound.rs` | звук затвора в момент съёмки: системный файл по цепочке путей, ключ `disable-sound` |
-| `src/upload.rs` | провайдеры загрузки снимка на hosting: trait-граница + реализация Artifacts (NSURLSession), ответ через `MainJob::UploadFinished` |
+| `src/upload.rs` | провайдеры загрузки снимка на hosting: trait-граница + реализация Artifacts (NSURLSession), ответ — одноразовый колбэк (`MainJob`-обёртка живёт в `app.rs`) |
 | `src/editor_window.rs` | окно редактора и канвас: ввод текста, chrome рамки; мышиные обработчики тонкие — `pixel_point` + пересылка в машину драга |
 | `src/editor_toolbar.rs` | тулбар и хром окна редактора: панель-полоса, слайдер, поповер палитры; стык с ядром — `set_state(ToolbarState)` / `ToolbarEvent` |
 | `src/editor_arrow_tuner.rs` | debug-тюнер стрелки за `MINISNAP_ARROW_DEBUG`: панель параметров, спеки, промпт в буфер; события едут через `ToolbarEvent` |
