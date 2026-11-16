@@ -511,10 +511,21 @@ mod tests {
         );
 
         // A second emit in the same second gets a collision number, not an
-        // overwrite.
-        let second = emit_shot(&frame, rect, 1.0, &dir, 100).expect("emit again");
-        assert_ne!(path, second);
-        assert!(second.to_string_lossy().ends_with("_2.png"));
+        // overwrite. The wall-clock second can tick between the two emits,
+        // so the second emit is retried until it lands in the same second
+        // as the previous one (the first retry starts early in a fresh
+        // second).
+        for attempt in 0..3 {
+            let second = emit_shot(&frame, rect, 1.0, &dir, 100).expect("emit again");
+            assert_ne!(path, second);
+            if second.to_string_lossy().ends_with("_2.png") {
+                break;
+            }
+            assert!(
+                attempt < 2,
+                "same-second collision suffix never appeared: {second:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
